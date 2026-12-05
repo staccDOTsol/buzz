@@ -78,6 +78,8 @@ fi
 export BUZZ_REQUIRE_RELAY_MEMBERSHIP=true
 export RELAY_OWNER_PUBKEY
 export BUZZ_RELAY_PRIVATE_KEY
+# Test relays do not join the Tor network; the harness-spawned ones inherit.
+export BUZZ_TOR=off
 
 # ── Start the membership-gated relay ─────────────────────────────────────────
 # A stale relay on :3000 would pass the readiness poll while silently running

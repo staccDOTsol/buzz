@@ -558,10 +558,12 @@ mesh-dev-fresh:
     export BUZZ_RESET_WEBVIEW_STATE=1
     exec just mesh=1 dev
 
-# Real serve->client->inference on this machine (not CI).
+# Real serve->client on this machine (not CI). Test relays opt out of Tor:
+# they share a working directory, and one Tor state directory serves one node.
 mesh-e2e-hardware:
     #!/usr/bin/env bash
     set -euo pipefail
+    export BUZZ_TOR=off
     cargo run -p buzz-mesh-smoke --example mesh_serve_client_smoke
 
 # Three isolated node processes: trusted member joins and infers; stranger is rejected.
@@ -569,12 +571,14 @@ mesh-e2e-hardware:
 mesh-e2e-admission:
     #!/usr/bin/env bash
     set -euo pipefail
+    export BUZZ_TOR=off
     cargo run -p buzz-mesh-smoke --example mesh_admission_smoke
 
 # Full hardware confidence suite: routing, owner admission, and real agent inference.
 mesh-e2e-confidence:
     #!/usr/bin/env bash
     set -euo pipefail
+    export BUZZ_TOR=off
     cargo build --release -p buzz-agent -p buzz-dev-mcp
     cargo run -p buzz-mesh-smoke --example mesh_serve_client_smoke
     cargo run -p buzz-mesh-smoke --example mesh_admission_smoke

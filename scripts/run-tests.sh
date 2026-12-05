@@ -49,6 +49,12 @@ else
   export REDIS_URL="redis://localhost:6379"
 fi
 
+# Test relays do not join the Tor network: the suite must pass without Tor
+# egress, and harnesses that run several relays from one working directory
+# would share one Tor state directory, which one node per directory forbids.
+# The relay's onion path is covered by its unit tests.
+export BUZZ_TOR="${BUZZ_TOR:-off}"
+
 # ---- Track results ----------------------------------------------------------
 
 declare -a PASSED=()

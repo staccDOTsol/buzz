@@ -44,6 +44,7 @@ Back up these before upgrades and on a regular schedule:
 - Postgres data (prefer pg_dump or a quiesced volume snapshot)
 - MinIO/S3 bucket contents for media and git objects
 - buzz-git-data volume (BUZZ_GIT_REPO_PATH=/data/git)
+- buzz-tor-data volume (the relay's onion key, BUZZ_TOR_DIR=/data/tor), or BUZZ_ONION_SEED in .env
 - Caddy data/config volumes if using compose.caddy.yml
 
 Keep Postgres + object/git state snapshots from the same maintenance window.

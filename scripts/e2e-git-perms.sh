@@ -338,6 +338,7 @@ export RELAY_URL="${RELAY_WS}"
 export RUST_LOG="buzz_relay=warn"
 export BUZZ_RELAY_PRIVATE_KEY="${BUZZ_RELAY_PRIVATE_KEY:-$(openssl rand -hex 32)}"
 export BUZZ_REQUIRE_AUTH_TOKEN=false
+export BUZZ_TOR=off
 
 # Clean repos dir (isolated test state)
 rm -rf "${REPO_ROOT}/repos"

@@ -483,6 +483,25 @@ and `outcome`.
 
 ## Relay Pod extensions
 
+### Tor onion (NIP-EI)
+
+The relay hosts itself as a Tor onion unless `BUZZ_TOR` is `off`, and advertises
+the address as `onion` in its NIP-11 document. Two settings decide whether the
+address survives a restart, and both go through `relay.extraEnv`:
+
+- `BUZZ_TOR_DIR` is where the onion key is written on first start. Mount a
+  volume there with `relay.extraVolumes` and `relay.extraVolumeMounts`, or
+  every pod start derives a new onion and publishes it over the old one.
+- `BUZZ_ONION_SEED`, the Ed25519 seed as 64 hex characters, pins the key
+  instead. Reference it from a Secret with a `valueFrom.secretKeyRef`. Use it
+  when replicas share one onion: one `BUZZ_TOR_DIR` serves one process, so
+  replicas that store the key on a shared volume must not start a second node
+  on it.
+
+The relay needs outbound access to the Tor network to serve the onion. It
+starts and passes readiness without one; `/_status` reports the onion's
+bootstrap state under `onion`.
+
 The chart exposes narrow extension points for init containers, volumes, relay
 volume mounts, and image command/argument overrides. `extraManifests` creates
 independent Kubernetes resources but cannot modify the chart-managed relay

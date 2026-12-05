@@ -37,6 +37,14 @@ image tag, then run `./run.sh upgrade`. For rolling test builds, set
   `!reset` tag to remove the direct relay port when Caddy terminates HTTPS.
 - Keep `BUZZ_RELAY_PRIVATE_KEY`, `BUZZ_GIT_HOOK_HMAC_SECRET`, database/Redis,
   and S3 secrets stable across restarts.
+- The relay hosts itself as a Tor onion by default (NIP-EI) and advertises it
+  as `onion` in its NIP-11 document. Its key is written once to the
+  `buzz-tor-data` volume (`BUZZ_TOR_DIR=/data/tor`), so the onion survives a
+  recreated container; back that volume up with the others. The relay needs
+  outbound access to the Tor network to serve it, and stays up without one.
+  Set `BUZZ_TOR=off` in `.env` to opt out, or `BUZZ_ONION_SEED` (64 hex
+  characters, the Ed25519 seed) to pin the key instead of storing it on the
+  volume.
 - `RELAY_OWNER_PUBKEY` is intentionally not prefixed with `BUZZ_`; it must be a
   64-character hex Nostr pubkey when closed relay mode is enabled.
 - `BUZZ_AUTO_MIGRATE` is opt-in. Set `BUZZ_AUTO_MIGRATE=true` or run

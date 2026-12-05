@@ -64,6 +64,9 @@ doc/
 identity.key
 **/identity.key
 
+# Tor state (created by the relay in CWD: its onion identity and client cache)
+/tor/
+
 # Claude Code worktrees
 .claude/worktrees/
 
