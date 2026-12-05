@@ -2219,12 +2219,17 @@ mod tests {
     /// warning fired. The `BUZZ_ADMIN_TOKEN` warning is the sole behavioral
     /// value of retaining the guards (the variable is otherwise inert), so it
     /// must be regression-protected: deleting a warn block has to fail a test.
+    ///
+    /// The caller holds the tracing dispatch lock and passes it in. It must be
+    /// taken *before* the env guards: the `shadow_logged` tests hold the
+    /// tracing lock while their state's `Config::for_test` waits for the
+    /// NIP-FI env lock, so a test that holds the env locks and then waits for
+    /// the tracing lock deadlocks against them.
     fn config_with_admin_env_capturing_logs(
+        _tracing: &std::sync::MutexGuard<'static, ()>,
         values: &[(&str, Option<&str>)],
     ) -> (Result<Config, ConfigError>, String) {
         use std::sync::{Arc, Mutex};
-
-        let _tracing = crate::test_support::tracing_dispatch_lock();
 
         #[derive(Clone)]
         struct CapturingMakeWriter {
@@ -2301,6 +2306,9 @@ mod tests {
 
     #[test]
     fn admin_token_set_is_ignored_and_warns_at_startup() {
+        // Tracing lock first, then the env locks: the order `shadow_logged`
+        // tests take them, so the two kinds of test cannot deadlock.
+        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Token authentication was removed. A lingering BUZZ_ADMIN_TOKEN with a
         // host is ignored (logged as a warning) and never changes the resolved
@@ -2310,11 +2318,14 @@ mod tests {
             (Some("nip98"), AdminAuth::Nip98),
             (Some("disabled"), AdminAuth::Disabled),
         ] {
-            let (config, logs) = config_with_admin_env_capturing_logs(&[
-                ("BUZZ_ADMIN_HOST", Some("admin.example")),
-                ("BUZZ_ADMIN_TOKEN", Some(SOME_ADMIN_TOKEN)),
-                ("BUZZ_ADMIN_AUTH", auth),
-            ]);
+            let (config, logs) = config_with_admin_env_capturing_logs(
+                &_tracing,
+                &[
+                    ("BUZZ_ADMIN_HOST", Some("admin.example")),
+                    ("BUZZ_ADMIN_TOKEN", Some(SOME_ADMIN_TOKEN)),
+                    ("BUZZ_ADMIN_AUTH", auth),
+                ],
+            );
             let admin = config
                 .unwrap_or_else(|e| {
                     panic!("BUZZ_ADMIN_TOKEN with auth={auth:?} must be ignored: {e:?}")
@@ -2428,14 +2439,19 @@ mod tests {
 
     #[test]
     fn admin_token_without_a_host_is_ignored_and_warns() {
+        // Tracing lock first, then the env locks: see the test above.
+        let _tracing = crate::test_support::tracing_dispatch_lock();
         let _guards = env_guards();
         // Even without BUZZ_ADMIN_HOST, a lingering BUZZ_ADMIN_TOKEN is ignored
         // (logged as a warning) — token auth was removed and the admin surface
         // stays absent because the host is unset, not because of the token.
-        let (config, logs) = config_with_admin_env_capturing_logs(&[
-            ("BUZZ_ADMIN_HOST", None),
-            ("BUZZ_ADMIN_TOKEN", Some(SOME_ADMIN_TOKEN)),
-        ]);
+        let (config, logs) = config_with_admin_env_capturing_logs(
+            &_tracing,
+            &[
+                ("BUZZ_ADMIN_HOST", None),
+                ("BUZZ_ADMIN_TOKEN", Some(SOME_ADMIN_TOKEN)),
+            ],
+        );
         let admin = config
             .expect("BUZZ_ADMIN_TOKEN without a host is ignored, not a startup error")
             .admin;
