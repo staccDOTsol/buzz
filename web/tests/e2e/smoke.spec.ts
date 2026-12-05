@@ -533,6 +533,121 @@ test("invite shows community artwork and name with a text-only fallback", async 
   await expect(page.locator(".invite-community-icon")).toHaveCount(0);
 });
 
+// The onion of the pinned NIP-EI test identity.
+const COMMUNITY_ONION =
+  "6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion";
+
+test("invite offers the community's onion address for Tor, and only a well-formed one", async ({
+  page,
+  context,
+}) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.route("**/api/join-policy", (route) =>
+    route.fulfill({ json: { policy: null } }),
+  );
+  await page.route("https://api.github.com/**", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  let metadata: { name: string; onion?: unknown } = {
+    name: "Honeycomb Studios",
+    onion: COMMUNITY_ONION,
+  };
+  await page.route("http://127.0.0.1:4173/", (route) => {
+    if (route.request().headers().accept === "application/nostr+json")
+      return route.fulfill({ json: metadata });
+    return route.continue();
+  });
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto("/invite/tor-preview");
+    await expect(page.locator(".invite-onion-address")).toHaveText(
+      COMMUNITY_ONION,
+    );
+    await expect(page.locator(".invite-community")).toContainText(
+      "Honeycomb Studios",
+    );
+    const layout = await page.evaluate(() => {
+      const card = document
+        .querySelector(".invite-community")
+        ?.getBoundingClientRect();
+      const address = document
+        .querySelector(".invite-onion-address")
+        ?.getBoundingClientRect();
+      if (!card || !address) throw new Error("Missing onion row");
+      return {
+        overflow: document.documentElement.scrollWidth > innerWidth,
+        inside:
+          address.left >= card.left &&
+          address.right <= card.right &&
+          address.top >= card.top &&
+          address.bottom <= card.bottom,
+      };
+    });
+    expect(layout).toEqual({ overflow: false, inside: true });
+  }
+  // A click copies the whole address.
+  await page.getByRole("button", { name: "Copy onion address" }).click();
+  await expect(
+    page.getByRole("button", { name: "Onion address copied" }),
+  ).toHaveText("Copied");
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    COMMUNITY_ONION,
+  );
+  // The state clears, and the keyboard copies too: the button is a button.
+  await expect(
+    page.getByRole("button", { name: "Copy onion address" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Copy onion address" }).focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Onion address copied" }),
+  ).toBeVisible();
+
+  for (const onion of [
+    "https://example.org",
+    `${COMMUNITY_ONION.slice(0, -7)}1.onion`,
+    COMMUNITY_ONION.slice(1),
+    62,
+    undefined,
+  ]) {
+    metadata = { name: "Honeycomb Studios", onion };
+    await page.goto("/invite/tor-preview");
+    await expect(page.locator(".invite-community")).toHaveText(
+      "Honeycomb Studios",
+    );
+    await expect(page.locator(".invite-onion")).toHaveCount(0);
+  }
+});
+
+test("invite says so when the onion address cannot be copied", async ({
+  page,
+}) => {
+  // Without a secure context there is no clipboard to write to.
+  await page.addInitScript(() =>
+    Object.defineProperty(navigator, "clipboard", { value: undefined }),
+  );
+  await page.route("**/api/join-policy", (route) =>
+    route.fulfill({ json: { policy: null } }),
+  );
+  await page.route("https://api.github.com/**", (route) =>
+    route.fulfill({ json: [] }),
+  );
+  await page.route("http://127.0.0.1:4173/", (route) => {
+    if (route.request().headers().accept === "application/nostr+json")
+      return route.fulfill({
+        json: { name: "Honeycomb Studios", onion: COMMUNITY_ONION },
+      });
+    return route.continue();
+  });
+  await page.goto("/invite/tor-preview");
+  await page.getByRole("button", { name: "Copy onion address" }).click();
+  await expect(
+    page.getByText(/Could not copy the onion address/),
+  ).toBeVisible();
+  // It never claims a copy that did not happen.
+  await expect(page.getByRole("button", { name: "Copied" })).toHaveCount(0);
+});
+
 test("invite swarm follows width and height changes with reduced motion", async ({
   page,
 }) => {

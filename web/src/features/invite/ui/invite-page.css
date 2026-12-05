@@ -43,17 +43,69 @@
 }
 .invite-community {
   display: flex;
-  align-items: center;
-  gap: 14px;
+  flex-direction: column;
+  gap: 12px;
   background: #f5f5f6;
   padding: 16px;
   border-radius: 16px;
+}
+.invite-community-main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
 }
 .invite-community p {
   min-width: 0;
   font-size: 16px;
   margin: 0;
   overflow-wrap: anywhere;
+}
+.invite-onion {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: #5f5f5f;
+}
+.invite-onion-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.invite-onion-address {
+  flex: 1 1 0;
+  min-width: 0;
+  font-family:
+    ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+  color: #0f0f0f;
+  overflow-wrap: anywhere;
+  user-select: all;
+  -webkit-user-select: all;
+}
+.invite-onion-suffix {
+  white-space: nowrap;
+}
+.invite-onion-copy {
+  flex: none;
+  min-height: 32px;
+  padding: 4px 14px;
+  border: 1px solid #dcdcdf;
+  border-radius: 999px;
+  background: #fff;
+  color: #0f0f0f;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.invite-onion-copy:hover {
+  background: #ececee;
+}
+.invite-onion-copy:focus-visible {
+  outline: 2px solid #0f0f0f;
+  outline-offset: 2px;
 }
 .invite-community-icon {
   flex: none;
@@ -116,6 +168,9 @@
   }
   .invite-community {
     padding: 14px;
+    gap: 12px;
+  }
+  .invite-community-main {
     gap: 12px;
   }
 }
