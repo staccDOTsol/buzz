@@ -15,11 +15,11 @@ use buzz_core::kind::{
     is_relay_admin_kind, KIND_AGENT_ENGRAM, KIND_AGENT_PROFILE, KIND_AGENT_TURN_METRIC,
     KIND_APPROVAL_DENY, KIND_APPROVAL_GRANT, KIND_AUTH, KIND_BOOKMARK_LIST, KIND_BOOKMARK_SET,
     KIND_CANVAS, KIND_CONTACT_LIST, KIND_DELETION, KIND_DM_ADD_MEMBER, KIND_DM_HIDE, KIND_DM_OPEN,
-    KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER, KIND_FOLLOW_SET,
-    KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP, KIND_GIT_ISSUE,
-    KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST, KIND_GIT_REPO_ANNOUNCEMENT,
-    KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT, KIND_GIT_STATUS_MERGED,
-    KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
+    KIND_ED25519_IDENTITY, KIND_EMOJI_ENTRY, KIND_EMOJI_LIST, KIND_EMOJI_SET, KIND_EVENT_REMINDER,
+    KIND_FOLLOW_SET, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_FORUM_VOTE, KIND_GIFT_WRAP,
+    KIND_GIT_ISSUE, KIND_GIT_PATCH, KIND_GIT_PR_UPDATE, KIND_GIT_PULL_REQUEST,
+    KIND_GIT_REPO_ANNOUNCEMENT, KIND_GIT_REPO_STATE, KIND_GIT_STATUS_CLOSED, KIND_GIT_STATUS_DRAFT,
+    KIND_GIT_STATUS_MERGED, KIND_GIT_STATUS_OPEN, KIND_HUDDLE_ENDED, KIND_HUDDLE_GUIDELINES,
     KIND_HUDDLE_PARTICIPANT_JOINED, KIND_HUDDLE_PARTICIPANT_LEFT, KIND_HUDDLE_STARTED,
     KIND_IA_ARCHIVE_REQUEST, KIND_IA_UNARCHIVE_REQUEST, KIND_LONG_FORM, KIND_MANAGED_AGENT,
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
@@ -40,7 +40,7 @@ use buzz_core::kind::{
 use buzz_core::tenant::TenantContext;
 use buzz_core::verification::verify_event;
 use buzz_core::CommunityId;
-use nostr::Event;
+use nostr::{Event, Tag};
 
 use crate::state::AppState;
 
@@ -249,6 +249,18 @@ pub(crate) enum CanvasRevisionSpec {
     NoHead,
     /// A 32-byte event ID the live canvas head must equal.
     Head(Vec<u8>),
+}
+
+/// NIP-EI: an identity-link event must name a well-formed Ed25519 key whose
+/// encodings match it and which countersigned the link to this author.
+/// Without the signature check any member could claim any Solana wallet.
+fn validate_identity_link(event: &Event) -> Result<(), IngestError> {
+    buzz_identity::parse_link_tags(
+        event.tags.iter().map(Tag::as_slice),
+        event.pubkey.as_bytes(),
+    )
+    .map(|_| ())
+    .map_err(|error| IngestError::Rejected(format!("invalid: identity link: {error}")))
 }
 
 /// Parse the optional canvas `expected-revision` precondition from an event.
@@ -645,7 +657,9 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_EMOJI_LIST
         // One entry per emoji (30180), keyed by (pubkey, kind, d_tag).
         | KIND_EMOJI_ENTRY
-        | KIND_AGENT_PROFILE => Ok(Scope::UsersWrite),
+        // NIP-EI identity link (10101): user-owned replaceable, keyed by pubkey.
+        | KIND_AGENT_PROFILE
+        | KIND_ED25519_IDENTITY => Ok(Scope::UsersWrite),
         KIND_DELETION
         | KIND_REACTION
         | KIND_GIFT_WRAP
@@ -845,6 +859,8 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | KIND_EVENT_REMINDER
             // Agent profile (10100): user-owned replaceable, keyed by pubkey.
             | KIND_AGENT_PROFILE
+            // NIP-EI identity link (10101): user-owned replaceable, keyed by pubkey.
+            | KIND_ED25519_IDENTITY
             // NIP-AP: persona definitions (30175): owner-authored, keyed by (pubkey, kind, d_tag).
             | KIND_PERSONA
             // NIP-AP: team (30176) + managed-agent (30177) definitions and the
@@ -3547,6 +3563,9 @@ async fn ingest_event_inner(
     if kind_u32 == KIND_EMOJI_ENTRY {
         validate_emoji_entry(&event)?;
     }
+    if kind_u32 == KIND_ED25519_IDENTITY {
+        validate_identity_link(&event)?;
+    }
 
     // Resolve the target reference, then use one DB transaction to upsert the
     // reaction row (dedup via ON CONFLICT) with reaction_event_id already set and
@@ -4407,6 +4426,234 @@ mod postgres_tests {
                 .expect("ensure user");
         }
         TenantContext::resolved(community, &host)
+    }
+
+    /// Sign an identity-link event carrying exactly `tags`.
+    fn signed_identity_link(
+        author: &nostr::Keys,
+        tags: Vec<Vec<String>>,
+        created_at: u64,
+    ) -> nostr::Event {
+        EventBuilder::new(Kind::Custom(KIND_ED25519_IDENTITY as u16), "")
+            .tags(
+                tags.iter()
+                    .map(|t| nostr::Tag::parse(t.iter().map(String::as_str)).expect("tag")),
+            )
+            .custom_created_at(nostr::Timestamp::from(created_at))
+            .sign_with_keys(author)
+            .expect("sign identity link")
+    }
+
+    /// A well-formed identity-link event by `author` for `ed25519`.
+    fn identity_link_event(
+        author: &nostr::Keys,
+        ed25519: &buzz_identity::Ed25519KeyPair,
+        created_at: u64,
+    ) -> nostr::Event {
+        signed_identity_link(
+            author,
+            buzz_identity::link_tags(ed25519, author.public_key().as_bytes()),
+            created_at,
+        )
+    }
+
+    async fn publish_identity_link(
+        state: &Arc<crate::state::AppState>,
+        tenant: &TenantContext,
+        event: nostr::Event,
+        keys: &nostr::Keys,
+    ) -> Result<IngestResult, IngestError> {
+        let auth = IngestAuth::Http {
+            pubkey: keys.public_key(),
+            scopes: vec![Scope::UsersWrite],
+            auth_method: HttpAuthMethod::Nip98,
+        };
+        ingest_event(state, tenant, event, auth).await
+    }
+
+    fn link_is_rejected(event: &nostr::Event, reason: &str) -> bool {
+        match validate_identity_link(event) {
+            Err(IngestError::Rejected(message)) => {
+                message.starts_with("invalid: identity link: ") && message.contains(reason)
+            }
+            other => panic!("expected Rejected mentioning {reason}, got {other:?}"),
+        }
+    }
+
+    /// NIP-EI: a link is valid only when its Ed25519 key countersigned this
+    /// author and every derived encoding matches that key.
+    /// Mutations: drop the signature check, the encoding checks, or the author
+    /// binding in `buzz_identity::parse_link_tags` → RED.
+    #[test]
+    fn identity_link_requires_a_countersignature_by_the_named_key() {
+        let author = nostr::Keys::generate();
+        let stranger = nostr::Keys::generate();
+        let ed25519 = buzz_identity::Ed25519KeyPair::generate();
+        assert!(validate_identity_link(&identity_link_event(&author, &ed25519, 1)).is_ok());
+
+        // Tags countersigned for a stranger, published by this author.
+        let stranger_tags = buzz_identity::link_tags(&ed25519, stranger.public_key().as_bytes());
+        assert!(link_is_rejected(
+            &signed_identity_link(&author, stranger_tags, 1),
+            "signature"
+        ));
+
+        // The tags name another Ed25519 key but keep this key's signature.
+        let thief = buzz_identity::Ed25519KeyPair::generate().public_key();
+        let mut stolen = buzz_identity::link_tags(&ed25519, author.public_key().as_bytes());
+        for tag in &mut stolen {
+            match tag[0].as_str() {
+                buzz_identity::TAG_ED25519 => tag[1] = thief.to_hex(),
+                buzz_identity::TAG_SOLANA => tag[1] = thief.solana_address(),
+                buzz_identity::TAG_ONION => tag[1] = thief.onion_address(),
+                _ => {}
+            }
+        }
+        assert!(link_is_rejected(
+            &signed_identity_link(&author, stolen, 1),
+            "signature"
+        ));
+    }
+
+    /// NIP-EI: every tag is required once and must agree with the named key.
+    #[test]
+    fn identity_link_rejects_missing_duplicate_and_mismatched_tags() {
+        let author = nostr::Keys::generate();
+        let ed25519 = buzz_identity::Ed25519KeyPair::generate();
+        let valid = buzz_identity::link_tags(&ed25519, author.public_key().as_bytes());
+        for name in [
+            buzz_identity::TAG_ED25519,
+            buzz_identity::TAG_ED25519_SIGNATURE,
+            buzz_identity::TAG_SOLANA,
+            buzz_identity::TAG_ONION,
+        ] {
+            let mut missing = valid.clone();
+            missing.retain(|tag| tag[0] != name);
+            assert!(link_is_rejected(
+                &signed_identity_link(&author, missing, 1),
+                "missing"
+            ));
+
+            let mut duplicate = valid.clone();
+            duplicate.push(
+                valid
+                    .iter()
+                    .find(|tag| tag[0] == name)
+                    .cloned()
+                    .expect("tag"),
+            );
+            assert!(link_is_rejected(
+                &signed_identity_link(&author, duplicate, 1),
+                "more than one"
+            ));
+        }
+        let other = buzz_identity::Ed25519KeyPair::generate().public_key();
+        for (name, value) in [
+            (buzz_identity::TAG_SOLANA, other.solana_address()),
+            (buzz_identity::TAG_ONION, other.onion_address()),
+        ] {
+            let mismatched: Vec<Vec<String>> = valid
+                .iter()
+                .map(|tag| {
+                    if tag[0] == name {
+                        vec![name.to_owned(), value.clone()]
+                    } else {
+                        tag.clone()
+                    }
+                })
+                .collect();
+            assert!(link_is_rejected(
+                &signed_identity_link(&author, mismatched, 1),
+                "does not match"
+            ));
+        }
+        let garbage: Vec<Vec<String>> = valid
+            .iter()
+            .map(|tag| {
+                if tag[0] == buzz_identity::TAG_ED25519 {
+                    vec![buzz_identity::TAG_ED25519.to_owned(), "not hex".to_owned()]
+                } else {
+                    tag.clone()
+                }
+            })
+            .collect();
+        assert!(link_is_rejected(
+            &signed_identity_link(&author, garbage, 1),
+            "invalid"
+        ));
+    }
+
+    /// Production-path regression for kind:10101: a forged link is refused by
+    /// `ingest_event` and never stored; a valid link is stored, and a newer
+    /// link by the same author replaces it.
+    /// Mutations: drop the `validate_identity_link` call or the
+    /// `KIND_ED25519_IDENTITY` scope arm → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn identity_link_ingest_validates_and_replaces() {
+        let state = ingest_state().await;
+        let author = nostr::Keys::generate();
+        let tenant = emoji_tenant(&state, &[&author]).await;
+        let now = chrono::Utc::now().timestamp() as u64;
+        let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+            .await
+            .expect("connect test Postgres");
+        let live_links = || {
+            let pool = pool.clone();
+            let community = *tenant.community().as_uuid();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM events WHERE community_id = $1 AND kind = $2 \
+                     AND deleted_at IS NULL",
+                )
+                .bind(community)
+                .bind(KIND_ED25519_IDENTITY as i32)
+                .fetch_one(&pool)
+                .await
+                .expect("count")
+            }
+        };
+
+        // A signature countersigned for a stranger, published under this author.
+        let stranger = nostr::Keys::generate();
+        let ed25519 = buzz_identity::Ed25519KeyPair::generate();
+        let forged = identity_link_event(&stranger, &ed25519, now);
+        let forged = signed_identity_link(
+            &author,
+            forged.tags.iter().map(|t| t.as_slice().to_vec()).collect(),
+            now,
+        );
+        match publish_identity_link(&state, &tenant, forged, &author).await {
+            Err(IngestError::Rejected(message)) => {
+                assert!(message.starts_with("invalid: identity link: "), "{message}")
+            }
+            Err(other) => panic!("expected Rejected, got {other:?}"),
+            Ok(_) => panic!("a forged link must be rejected"),
+        }
+        assert_eq!(live_links().await, 0, "a forged link is not stored");
+
+        let first = publish_identity_link(
+            &state,
+            &tenant,
+            identity_link_event(&author, &ed25519, now - 10),
+            &author,
+        )
+        .await
+        .expect("first link");
+        assert!(first.accepted, "{}", first.message);
+        assert_eq!(live_links().await, 1);
+
+        let rotated = buzz_identity::Ed25519KeyPair::generate();
+        let second = publish_identity_link(
+            &state,
+            &tenant,
+            identity_link_event(&author, &rotated, now),
+            &author,
+        )
+        .await
+        .expect("rotated link");
+        assert!(second.accepted, "{}", second.message);
+        assert_eq!(live_links().await, 1, "a newer link replaces the older one");
     }
 
     /// Production-path regression for kind:30180: invalid entries are refused by

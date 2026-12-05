@@ -75,6 +75,10 @@ pub struct RelayInfo {
     /// Public WebSocket URL of the dedicated NIP-AB device-pairing relay.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pairing_relay_url: Option<String>,
+    /// The relay's Tor v3 onion address (NIP-EI), when it hosts one. The
+    /// WebSocket and HTTP surfaces are served on port 80 of that address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onion: Option<String>,
     /// Canonical origin (`scheme://host[:port]`, no path) of the deployment
     /// admin API, advertised only when the admin surface is configured
     /// (`config.admin.is_some()`). Lets desktop auto-discover the admin
@@ -278,6 +282,9 @@ impl RelayInfo {
             "buzz-search-sort".to_string(),
             // Bridge `/query` search accepts `search_from: "people" | "agents"`.
             "buzz-search-from".to_string(),
+            // The relay validates kind:10101 identity links: an Ed25519 key
+            // countersigning its Nostr author (NIP-EI).
+            "nip-ei".to_string(),
             // kind:9002 `unlisted` (NOSTR.md, Unlisted channels). A relay
             // without it ignores the tag beside `visibility`, so a client
             // checks this before opening a channel as unlisted.
@@ -348,6 +355,7 @@ impl RelayInfo {
             source_sha: advertised_source_sha(crate::build_info::source_sha()),
             limitation: Some(relay_limitation(max_message_length, advertise_fi)),
             pairing_relay_url: pairing_relay_url.map(str::to_string),
+            onion: None,
             admin_api: admin_api.map(str::to_string),
             gif,
             relay_self: relay_self.map(|s| s.to_string()),
@@ -500,6 +508,8 @@ pub(crate) async fn nip11_document(
         state.config.klipy.as_ref().map(|_| "klipy"),
     );
     info.requires_nip_fi = policy.required;
+    // The onion address comes from the running service, never from the host.
+    info.onion = state.onion().map(|onion| onion.onion_address().to_owned());
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;
     info.artifacts["incremental"] = crate::api::artifact_sync::capability();
     info.artifacts["summary"] = serde_json::json!({ "version": 1 });
@@ -1128,5 +1138,43 @@ mod tests {
     fn admin_api_advertised_as_https_for_non_loopback_host() {
         let advertised = admin_api_advertisement(Some(&admin_config("admin.example.com")));
         assert_eq!(advertised.as_deref(), Some("https://admin.example.com"));
+    }
+
+    /// A relay names its onion once the onion service is hosted, and leaves
+    /// the field out before that. The address comes from the running service,
+    /// never from the request host.
+    /// Mutation: drop the `onion` assignment in `nip11_document` → RED.
+    #[tokio::test]
+    async fn the_document_names_the_hosted_onion() {
+        use crate::onion_boot::test_support::{hosted, ONION};
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        state.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        let document = |host: &'static str| {
+            let state = state.clone();
+            async move {
+                serde_json::to_value(super::nip11_document(&state, host).await.unwrap()).unwrap()
+            }
+        };
+        assert!(document("relay.example").await.get("onion").is_none());
+
+        state.onion.set(hosted(None)).expect("set once");
+        let served = document("relay.example").await;
+        assert_eq!(served["onion"], ONION);
+        assert!(
+            served["supported_extensions"]
+                .as_array()
+                .expect("extensions")
+                .contains(&serde_json::json!("nip-ei")),
+            "a relay that validates identity links says so"
+        );
     }
 }

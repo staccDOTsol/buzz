@@ -1718,6 +1718,12 @@ pub struct AppState {
     /// [`AppState::mesh`].
     pub mesh: Arc<std::sync::OnceLock<crate::mesh_boot::MeshHandle>>,
 
+    /// The onion service, set once by `main.rs` after `onion_boot`. Unset
+    /// means no onion: `BUZZ_TOR=off`, Tor not started yet, or Tor failed to
+    /// start. Access via [`AppState::onion`]. The Tor client itself is owned
+    /// by `main.rs`, for the life of the process.
+    pub onion: Arc<std::sync::OnceLock<crate::onion_boot::OnionService>>,
+
     /// NIP-FI federated-identity assertion verifier, shared across all HTTP
     /// ingress and WebSocket upgrade checks.
     ///
@@ -2013,6 +2019,7 @@ impl AppState {
             // `crates/buzz-test-client` once those land).
             tracer: Arc::new(crate::conformance::NoopTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
+            onion: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,
             nip_fi_policy,
             nip_fi_jwks_source,
@@ -2059,6 +2066,23 @@ impl AppState {
     /// must no-op to today's behavior. Set once by `main.rs` after boot.
     pub fn mesh(&self) -> Option<&crate::mesh_boot::MeshHandle> {
         self.mesh.get()
+    }
+
+    /// The onion service. `None` means the relay hosts no onion. Set once by
+    /// `main.rs` after boot.
+    pub fn onion(&self) -> Option<&crate::onion_boot::OnionService> {
+        self.onion.get()
+    }
+
+    /// The community a request for `normalized_host` resolves to when that
+    /// host is this relay's own onion (NIP-EI): its deployment community,
+    /// which the public URL serves too.
+    pub(crate) fn onion_alias(&self, normalized_host: &str) -> Option<CommunityId> {
+        let onion = self.onion.get()?;
+        onion
+            .serves_host(normalized_host)
+            .then(|| onion.community())
+            .flatten()
     }
 
     /// Publish a completed partition audit for cached diagnostics.

@@ -30,6 +30,10 @@ buzz-pubsub = { workspace = true }
 buzz-audit = { workspace = true }
 buzz-search = { workspace = true }
 buzz-relay-mesh = { workspace = true }
+# NIP-EI: validates the Ed25519 countersignature on identity-link events.
+buzz-identity = { workspace = true }
+# Hosts the relay as a Tor v3 onion (`BUZZ_TOR`).
+buzz-tor = { workspace = true }
 async-trait = "0.1"
 postcard = { workspace = true }
 axum = { workspace = true }

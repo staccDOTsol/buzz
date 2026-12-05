@@ -79,6 +79,8 @@ pub enum StartupStep {
     HealthBind,
     /// Bind the public relay listener.
     ListenerBind,
+    /// Host the relay as a Tor onion (no-op when `BUZZ_TOR=off`).
+    TorBoot,
 }
 
 impl StartupStep {
@@ -102,6 +104,7 @@ impl StartupStep {
         Self::LargeRosterReconcile,
         Self::HealthBind,
         Self::ListenerBind,
+        Self::TorBoot,
     ];
 
     /// Stable `phase` label value.
@@ -125,6 +128,7 @@ impl StartupStep {
             Self::LargeRosterReconcile => "large_roster_reconcile",
             Self::HealthBind => "health_bind",
             Self::ListenerBind => "listener_bind",
+            Self::TorBoot => "tor_boot",
         }
     }
 }

@@ -313,6 +313,14 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `protect remove` | Remove a protection rule |
 | `raw` | `query` | Run one Nostr filter or an array of filters (POST /query); prints the relay's JSON response |
 | | `publish` | Build, sign, and publish any event from `--kind`/`--tag`/`--content` or `--event-json` |
+| `identity` | `derive` | Derive the Solana and onion addresses of a BIP-39 mnemonic, or generate a new identity (local) |
+| | `convert` | Print every encoding of an Ed25519 key given in any of them (local) |
+| | `sign` / `verify` | Sign a message with, or check a signature against, the Ed25519 identity (local) |
+| | `show` | Show your Nostr key beside your Solana address and onion address |
+| | `link` | Bind your Nostr key to your Ed25519 key (kind 10101, NIP-EI) |
+| | `get` | Read and verify an author's linked identity |
+| `tor` | `status` | Show the relay's onion address, whether it validates identity links, and whether the relay's own key signed that onion |
+| | `serve` | Run a Tor node serving a local port as your onion, linked to your Nostr key |
 | `upload` | `file` | Upload a file to the Blossom store |
 | `pack` | `validate` | Validate a persona pack (local, no relay) |
 | | `inspect` | Inspect a persona pack (local, no relay) |

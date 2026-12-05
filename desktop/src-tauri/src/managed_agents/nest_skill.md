@@ -68,6 +68,14 @@ Output varies by command group — `--help` shows flags but not response shapes.
 | `mem set/patch/rm` | nothing to stdout; progress to stderr |
 | `mem ls` | tab-delimited (`slug\tcreated_at\tevent_id`) by default; `--json` for JSON array |
 | `reactions get` | `{"reactions": [{emoji, count, pubkeys}]}` — aggregated, not raw events |
+| `identity derive` | `{ed25519_pubkey, solana_address, onion_address, nostr_pubkey}`; a newly generated identity adds `mnemonic`, printed once |
+| `identity convert` | `{ed25519_pubkey, solana_address, onion_address}` for a key given in any of them |
+| `identity sign` | `{ed25519_pubkey, message, signature}` |
+| `identity verify` | `{valid, ed25519_pubkey}`, or `{valid:false}` with exit 1 |
+| `identity link` | write result plus `solana_address` and `onion_address` |
+| `identity get` | `{pubkey, linked, verified}`; when verified, the three encodings; otherwise `error` |
+| `tor status` | `{relay_url, onion_address, validates_identity_links, your_onion_address, relay_link}` |
+| `tor serve` | one line `{onion_address, target, solana_address, link}`, then progress to stderr; blocks until stopped |
 | `pack validate/inspect` | human-readable text, not JSON |
 
 **Errors** go to stderr as `{"error": "<category>", "message": "<detail>"}`. Exit codes: 0 = success, 1 = input/not-found, 2 = relay/network, 3 = auth, 4 = other, 5 = write conflict (value superseded).
@@ -84,6 +92,14 @@ buzz --format compact feed get               # [{id, content, created_at}]
 ```
 
 Write commands are unaffected. `--format json` returns full fields; `--format agent` (the harness default) is described above.
+
+## Identity and Tor (NIP-EI)
+
+One Ed25519 key is a Solana wallet address and a Tor v3 onion address. `buzz identity link` (kind 10101) binds it to your Nostr key, and both keys sign. The relay rejects a link that is not countersigned, and `identity get` checks both signatures itself before it reports an address. The key comes from `BUZZ_MNEMONIC` (with `BUZZ_MNEMONIC_PASSPHRASE`, `BUZZ_IDENTITY_ACCOUNT`) or `BUZZ_ED25519_SEED`. Never read or echo those values, and never ask for a mnemonic in chat.
+
+`identity derive`, `convert`, `sign`, and `verify` are local: they need no relay. `identity verify` exits 1 and prints `{"valid":false}` when a signature does not check.
+
+Every relay hosts itself as a Tor onion and advertises it as `onion` in NIP-11. `tor status` reads it, and its `relay_link.state` says whether the relay's own key signed that onion (`verified`), signed a different one (`mismatch`), or has no valid link. `tor serve <port>` runs a Tor node on this install, serving a local port as your own onion, and blocks until stopped — start it only when asked.
 
 ## Communication Patterns
 

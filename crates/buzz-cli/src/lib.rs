@@ -11,6 +11,7 @@ mod desktop_provider;
 mod error;
 mod federated_identity;
 mod help_tree;
+mod identity_key;
 mod links;
 mod validate;
 
@@ -147,7 +148,10 @@ Configuration (flags override env vars):
     an assertion, the adapter mints it, and the CLI sends it on every request.
   BUZZ_OUTPUT_FORMAT Default --format; unknown values fall back to json  [optional]
 
-The 'pack' subcommand runs locally and does not require a relay connection.
+The 'pack' subcommand and `identity derive/convert/sign/verify` run locally and\n\
+do not require a relay connection. `identity sign` and `identity link` take the\n\
+Ed25519 key from BUZZ_MNEMONIC (with BUZZ_MNEMONIC_PASSPHRASE and\n\
+BUZZ_IDENTITY_ACCOUNT) or BUZZ_ED25519_SEED.\n
 
 Exit codes: 0=ok  1=bad input  2=relay/network error  3=auth error  4=other  5=write conflict
 Errors are JSON on stderr: {\"error\": \"<category>\", \"message\": \"<detail>\"}"
@@ -364,6 +368,90 @@ enum Cmd {
     /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
     #[command(subcommand)]
     Raw(RawCmd),
+    /// Derive, inspect, link, and verify your Ed25519 identity: a Solana
+    /// address and a Tor onion address bound to your Nostr key
+    #[command(subcommand)]
+    Identity(IdentityCmd),
+    /// Find a relay's Tor onion, or run a Tor node that serves a local port
+    /// as your own onion
+    #[command(subcommand)]
+    Tor(TorCmd),
+}
+
+/// `buzz tor` subcommands.
+#[derive(Subcommand)]
+pub enum TorCmd {
+    /// Show the relay's onion address, whether it validates identity links,
+    /// and whether the relay's own key signed that onion
+    Status,
+    /// Run a Tor node on this install: serve a local port as your onion and
+    /// link that onion to your Nostr key. Runs until Ctrl-C.
+    #[command(after_help = "Example:\n  buzz tor serve 8080")]
+    Serve {
+        /// Local TCP port to serve on every port of your onion
+        port: u16,
+    },
+}
+
+/// `buzz identity` subcommands: the Ed25519 identity collapse (NIP-EI).
+///
+/// `derive`, `convert`, `sign`, and `verify` run locally and need no relay.
+/// `show`, `link`, and `get` use the CLI's Nostr key.
+#[derive(Subcommand)]
+pub enum IdentityCmd {
+    /// Derive the Solana address and onion address a BIP-39 mnemonic backs.
+    ///
+    /// With no `--mnemonic`, a new mnemonic is generated and printed once,
+    /// together with the Nostr key (NIP-06) it also backs. Nothing is stored.
+    #[command(
+        after_help = "Examples:\n  buzz identity derive\n  buzz identity derive --words 24\n  printf '%s' \"$BUZZ_MNEMONIC\" | buzz identity derive --mnemonic -"
+    )]
+    Derive {
+        /// BIP-39 mnemonic. Use `-` to read it from stdin; omit to generate a new identity.
+        #[arg(long)]
+        mnemonic: Option<String>,
+        /// BIP-39 passphrase (default: none)
+        #[arg(long, default_value = "", hide_env_values = true)]
+        passphrase: String,
+        /// Account index in m/44'/501'/account'/0'
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+        /// Words in a generated mnemonic: 12, 15, 18, 21, or 24
+        #[arg(long, default_value_t = 12)]
+        words: usize,
+    },
+    /// Show every encoding of one Ed25519 key, given in any of them
+    #[command(
+        after_help = "Examples:\n  buzz identity convert HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk\n  buzz identity convert 6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion"
+    )]
+    Convert {
+        /// Hex public key, Solana address, or onion address
+        key: String,
+    },
+    /// Sign a message with your Ed25519 identity
+    Sign {
+        /// Message to sign. Use `-` to read it from stdin.
+        message: String,
+    },
+    /// Check an Ed25519 signature. Prints the result; exits 1 when it does not verify.
+    Verify {
+        /// Signer: hex public key, Solana address, or onion address
+        key: String,
+        /// Message that was signed. Use `-` to read it from stdin.
+        message: String,
+        /// Signature as 128 hexadecimal characters. Use `-` to read it from stdin.
+        signature: String,
+    },
+    /// Show your Nostr key beside your Ed25519 identity
+    Show,
+    /// Bind your Nostr key to your Ed25519 key (kind 10101). Replaces any earlier link.
+    Link,
+    /// Read an author's linked identity, checking both of its signatures
+    Get {
+        /// Author's Nostr public key (hex or npub)
+        #[arg(long)]
+        pubkey: String,
+    },
 }
 
 /// `buzz raw` subcommands: query or publish any Nostr event with the CLI's
@@ -2725,6 +2813,13 @@ pub(crate) async fn connect(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    // Identity tools that touch no relay run before any credential resolves,
+    // so `buzz identity derive` works before a key or a relay exists.
+    if let Cmd::Identity(ref sub) = cli.command {
+        if let Some(result) = commands::identity::run_local(sub, &mut std::io::stdout()) {
+            return result;
+        }
+    }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {
@@ -2784,6 +2879,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
+        Cmd::Identity(sub) => commands::identity::dispatch(sub, &client, &cli.format).await,
+        Cmd::Tor(sub) => commands::tor::dispatch(sub, &client).await,
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
     }
 }
@@ -3061,6 +3158,7 @@ mod tests {
             "feed",
             "gifs",
             "huddles",
+            "identity",
             "issues",
             "media",
             "mem",
@@ -3076,6 +3174,7 @@ mod tests {
             "repos",
             "sidebar",
             "social",
+            "tor",
             "upload",
             "users",
             "workflows",
@@ -3171,6 +3270,11 @@ mod tests {
             vec!["get", "history", "restore", "set"]
         );
         assert_eq!(names(&cmd, "reactions"), vec!["add", "get", "remove"]);
+        assert_eq!(
+            names(&cmd, "identity"),
+            vec!["convert", "derive", "get", "link", "show", "sign", "verify"]
+        );
+        assert_eq!(names(&cmd, "tor"), vec!["serve", "status"]);
         assert_eq!(
             names(&cmd, "emoji"),
             vec!["export", "import", "list", "rm", "set"]

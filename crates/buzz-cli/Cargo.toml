@@ -32,8 +32,10 @@ serde_json = { workspace = true }
 # Structured error types with exit code mapping
 thiserror = { workspace = true }
 
-# Nostr event signing — used in `buzz auth`, auto-mint, and signed event writes
-nostr = { workspace = true }
+# Nostr event signing — used in `buzz auth`, auto-mint, and signed event writes.
+# `nip06` derives a Nostr key from a mnemonic, so `identity derive` can show
+# the one key a phrase backs next to its Solana address and onion.
+nostr = { workspace = true, features = ["nip06"] }
 
 # UUID parsing for validate_uuid + event building
 uuid = { workspace = true }
@@ -66,6 +68,12 @@ infer = "0.19"
 
 # URL parsing — extract server domain for Blossom auth tag
 url = { workspace = true }
+
+# Ed25519 identity collapse behind `buzz identity` (NIP-EI)
+buzz-identity = { workspace = true }
+
+# `buzz tor serve` runs an embedded Tor client and hosts a local port as an onion
+buzz-tor = { workspace = true }
 
 # Persona pack parsing, validation, and resolution
 buzz-persona = { path = "../buzz-persona" }

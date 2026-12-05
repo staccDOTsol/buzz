@@ -141,6 +141,8 @@ buzz-acp            (agent harness — bridges relay @mentions → AI agents via
 buzz-sdk            (typed Nostr event builders — used by buzz-acp and buzz-cli)
 buzz-media          (Blossom/S3 media storage)
 buzz-cli            (agent-first CLI)
+buzz-identity       (Ed25519 identity collapse: one key as a Solana address and a Tor onion, NIP-EI)
+buzz-tor            (embedded Tor client that hosts a service as a v3 onion)
 buzz-admin          (operator CLI: relay membership + key generation)
 buzz-test-client    (integration test harness + manual CLI)
 ```

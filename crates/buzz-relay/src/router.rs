@@ -1265,6 +1265,10 @@ async fn status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         chrono::Utc::now(),
         state.config.partition_audit_interval,
     );
+    payload["onion"] = match state.onion() {
+        Some(onion) => onion.status_payload(),
+        None => json!({ "enabled": state.config.tor.enabled }),
+    };
     Json(payload)
 }
 
@@ -5227,5 +5231,43 @@ mod tests {
         .await;
         assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
         assert_eq!(verifier.calls(), 1);
+    }
+
+    /// `/_status` says whether Tor is on before an onion is hosted, and
+    /// reports the hosted onion after.
+    /// Mutation: drop the `onion` key from `status_handler` → RED.
+    #[tokio::test]
+    async fn status_reports_tor_and_the_hosted_onion() {
+        use crate::onion_boot::test_support::{hosted, ONION};
+        async fn onion_payload(state: Arc<AppState>) -> serde_json::Value {
+            let response = status_handler(State(state)).await.into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("status body");
+            serde_json::from_slice::<serde_json::Value>(&bytes).expect("status JSON")["onion"]
+                .clone()
+        }
+
+        let mut state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        // Whatever the environment says, an operator who turned Tor off is told so.
+        let config = Arc::make_mut(&mut Arc::get_mut(&mut state).expect("exclusive").config);
+        config.tor.enabled = false;
+        assert_eq!(
+            onion_payload(state.clone()).await,
+            json!({ "enabled": false })
+        );
+
+        state.onion.set(hosted(None)).expect("set once");
+        assert_eq!(
+            onion_payload(state).await,
+            json!({
+                "onion": ONION,
+                "bootstrap": { "state": "bootstrapping", "attempt": 1 },
+                "identity_link_published": false,
+            })
+        );
     }
 }

@@ -19,6 +19,14 @@ pub(crate) fn serves_host(config: &Config, host: &str) -> bool {
     }
 }
 
+/// Whether `host` is this relay's own onion address (NIP-EI). The onion is
+/// served by the same community as the public URL.
+fn is_own_onion(state: &AppState, host: &str) -> bool {
+    state
+        .onion()
+        .is_some_and(|onion| onion.serves_host(&normalize_host(host)))
+}
+
 // Only these control-plane paths can bypass community serving admission. Their
 // own authentication/authorization still runs. Keep authority and path checks
 // together: a management-looking path on an extra tenant is not an exception.
@@ -77,7 +85,7 @@ pub(crate) async fn admit_request(
         .get(axum::http::header::HOST)
         .and_then(|host| host.to_str().ok())
         .unwrap_or("");
-    if serves_host(&state.config, host) {
+    if serves_host(&state.config, host) || is_own_onion(&state, host) {
         next.run(request).await
     } else {
         // Same empty, generic rejection as an unmapped host; never reveal

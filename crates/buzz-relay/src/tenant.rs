@@ -163,6 +163,12 @@ impl HostResolver for crate::state::AppState {
         &self,
         normalized_host: &str,
     ) -> Result<Option<CommunityId>, Self::Error> {
+        // The relay's own onion is another name for its deployment
+        // community. The alias comes from config and the identity key, never
+        // from the client, so it resolves before and without the host cache.
+        if let Some(community) = self.onion_alias(normalized_host) {
+            return Ok(Some(community));
+        }
         let fresh = || {
             self.tenant_host_cache
                 .get(normalized_host)
@@ -440,5 +446,53 @@ mod tests {
             bind_community(&*state, "relay.example").await,
             Err(BindError::Lookup(_))
         ));
+    }
+
+    /// The relay's own onion (NIP-EI) is another name for its deployment
+    /// community: it binds from the hosted onion service, with no database
+    /// and no host-cache entry, on any port of the onion. Before the service
+    /// is hosted, and for any other onion, binding fails closed.
+    /// Mutation: drop the onion alias from the resolver → RED.
+    #[tokio::test]
+    async fn the_relay_s_own_onion_binds_its_deployment_community() {
+        use crate::onion_boot::test_support::{hosted, ONION};
+        const OTHER: &str = "2v7o3bkbihajwn3eieyngplltc2equw5igrq7m7bjqvwqgt7ati5eicaid.onion";
+
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://buzz@127.0.0.1:1/buzz",
+        )
+        .await;
+        let fails_closed = |host: String| {
+            let state = state.clone();
+            async move {
+                assert!(
+                    matches!(
+                        bind_community(&*state, &host).await,
+                        Err(BindError::Lookup(_))
+                    ),
+                    "{host}"
+                );
+            }
+        };
+        for host in [ONION.to_owned(), format!("{ONION}:3000"), OTHER.to_owned()] {
+            fails_closed(host).await;
+        }
+
+        let community = CommunityId::from_uuid(Uuid::from_u128(9));
+        state
+            .onion
+            .set(hosted(Some(Uuid::from_u128(9))))
+            .expect("set once");
+        for host in [
+            ONION.to_owned(),
+            ONION.to_ascii_uppercase(),
+            format!("{ONION}:3000"),
+        ] {
+            let bound = bind_community(&*state, &host)
+                .await
+                .unwrap_or_else(|error| panic!("{host} must bind: {error:?}"));
+            assert_eq!(bound.community(), community, "{host}");
+        }
+        fails_closed(OTHER.to_owned()).await;
     }
 }

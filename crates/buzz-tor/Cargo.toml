@@ -1,0 +1,48 @@
+[package]
+name = "buzz-tor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embedded Tor client that hosts a Buzz service as a Tor v3 onion"
+
+[dependencies]
+# The Tor Project's Rust Tor client. `rustls` and `tokio` match the relay; the
+# process must install a rustls CryptoProvider before the first connection.
+# `onion-service-service` hosts onions, `onion-service-client` dials them.
+# `experimental-api` is needed to hand the service an explicit identity key,
+# and `ephemeral-keystore` keeps that key in memory: Buzz owns the key, so the
+# store must never outlive it or collide with it on restart.
+# All arti crates are pinned together; they require exact-version agreement.
+arti-client = { version = "=0.49.0", default-features = false, features = [
+    "tokio",
+    "rustls",
+    "compression",
+    "static-sqlite",
+    "onion-service-service",
+    "onion-service-client",
+    "experimental-api",
+    "ephemeral-keystore",
+    "keymgr",
+] }
+tor-hscrypto = "=0.49.0"
+tor-hsservice = "=0.49.0"
+tor-hsrproxy = "=0.49.0"
+tor-keymgr = "=0.49.0"
+tor-llcrypto = "=0.49.0"
+tor-rtcompat = "=0.49.0"
+futures-util = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+buzz-identity = { workspace = true }
+
+[dev-dependencies]
+# Renders an onion address the way arti's own logging does, to cross-check ours.
+safelog = "0.10"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde_json = { workspace = true }
+tempfile = "3"

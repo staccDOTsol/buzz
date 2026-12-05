@@ -1597,6 +1597,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         router,
         health_router,
         Arc::clone(&state),
+        deployment_community.as_ref(),
         jwks_refresh_cancel,
         jwks_refresh_handle,
     )
@@ -2229,6 +2230,7 @@ async fn serve(
     router: axum::Router,
     health_router: axum::Router,
     state: Arc<AppState>,
+    deployment_community: Option<&buzz_core::TenantContext>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
 ) -> anyhow::Result<()> {
@@ -2316,6 +2318,41 @@ async fn serve(
         .await
         .map_err(|e| anyhow::anyhow!("Failed to bind {}: {e}", config.bind_addr))?;
     info!(addr = %config.bind_addr, "buzz-relay TCP listening");
+    step.finish();
+
+    // Every relay hosts itself as a Tor v3 onion (NIP-EI) unless the operator
+    // opts out. Joining the Tor network happens in the background: the relay
+    // serves over its public URL at once and still comes up where Tor is
+    // unreachable. A relay that cannot host its onion is degraded, not down.
+    let mut step = StepTimer::start(StartupStep::TorBoot);
+    let onion_target = buzz_relay::onion_boot::onion_target(config.bind_addr);
+    // The handle owns the Tor client. It has to outlive the server below, or
+    // the onion stops being reachable while NIP-11 still advertises it.
+    let _onion_client = match buzz_relay::onion_boot::boot_onion(
+        &state,
+        deployment_community,
+        onion_target,
+    )
+    .await
+    {
+        Ok(Some(handle)) => {
+            let onion = handle.service().onion_address().to_owned();
+            if state.onion.set(handle.service()).is_err() {
+                unreachable!("onion service is set exactly once, right here");
+            }
+            info!(onion = %onion, "buzz-relay onion hosted");
+            Some(handle)
+        }
+        Ok(None) => {
+            info!("Onion service off (BUZZ_TOR=off)");
+            None
+        }
+        Err(error) => {
+            error!("Onion service failed to start; serving without Tor: {error}");
+            step.degrade();
+            None
+        }
+    };
     step.finish();
 
     #[cfg(unix)]

@@ -89,6 +89,15 @@ pub const KIND_HTTP_AUTH: u32 = 27235;
 /// Agent metadata + owner reference (replaceable, agent-authored).
 pub const KIND_AGENT_PROFILE: u32 = 10100;
 
+/// NIP-EI: Ed25519 identity link (replaceable, author-owned).
+///
+/// Binds the author's Nostr key to an Ed25519 key that is at once a Solana
+/// address and a Tor v3 onion address. The Ed25519 key countersigns the link,
+/// so neither key can be bound to the other without both consenting. One
+/// link per key: a newer event replaces an older one. See
+/// `docs/nips/NIP-EI.md`.
+pub const KIND_ED25519_IDENTITY: u32 = 10101;
+
 /// NIP-AE: Agent Engram (parameterized replaceable, agent-authored).
 ///
 /// Encrypted memory record for AI agents. Addressed by `(pubkey_a, kind, d_tag)`,
@@ -741,6 +750,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_GIFT_WRAP,
     KIND_FILE_METADATA,
     KIND_AGENT_PROFILE,
+    KIND_ED25519_IDENTITY,
     KIND_AGENT_ENGRAM,
     KIND_EVENT_REMINDER,
     KIND_PERSONA,

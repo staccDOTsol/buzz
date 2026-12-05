@@ -36,6 +36,8 @@ members = [
     "crates/buzz-backend-kubernetes",
     "crates/buzz-datastore-tracing",
     "crates/buzz-scope-lint",
+    "crates/buzz-identity",
+    "crates/buzz-tor",
     "examples/countdown-bot",
 ]
 exclude = ["desktop/src-tauri"]
@@ -164,6 +166,8 @@ buzz-sdk = { path = "crates/buzz-sdk" }
 buzz-ws-client = { path = "crates/buzz-ws-client" }
 buzz-relay-mesh = { path = "crates/buzz-relay-mesh" }
 buzz-datastore-tracing = { path = "crates/buzz-datastore-tracing" }
+buzz-identity = { path = "crates/buzz-identity" }
+buzz-tor = { path = "crates/buzz-tor" }
 
 [profile.release]
 lto = "thin"

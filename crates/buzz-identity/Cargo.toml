@@ -1,0 +1,29 @@
+[package]
+name = "buzz-identity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Ed25519 identity collapse: one key as a Solana address and a Tor v3 onion"
+
+[dependencies]
+# Mnemonic parsing and BIP-39 seed derivation.
+bip39 = { version = "2.2", default-features = false, features = ["std"] }
+# Solana addresses are the Bitcoin-alphabet base58 of the public key.
+bs58 = { version = "0.5", default-features = false, features = ["std"] }
+# Onion addresses are unpadded base32.
+data-encoding = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = "3"
+hex = { workspace = true }
+hmac = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+# The onion address checksum is SHA3-256.
+sha3 = { version = "0.12", default-features = false }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

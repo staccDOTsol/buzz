@@ -506,6 +506,73 @@ buzz notes get --name dco-check   # exits non-zero: not found
 buzz notes rm --name does-not-exist   # exits non-zero
 ```
 
+### 6.13 Identity & Tor (NIP-EI)
+
+One Ed25519 key is a Solana address and a Tor onion address at once. The
+commands below pin the public BIP-39 reference mnemonic; its key is
+`f0362762…`, its Solana address `HAgk14…Kpqk`, its onion `6a3c…qlid.onion`.
+Never paste a real mnemonic into a shell: pipe it on stdin, as here.
+
+`derive`, `convert`, `sign` and `verify` are local and need no relay.
+
+```bash
+# derive: every encoding of a mnemonic, beside the Nostr key (NIP-06) it also backs
+printf '%s' "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about" \
+  | buzz identity derive --mnemonic -
+# Expected: {"ed25519_pubkey":"f036276246a75b9de3349ed42b15e232f6518fc20f5fcd4f1d64e81f9bd258f7","nostr_pubkey":"npub1…","onion_address":"6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion","solana_address":"HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk"}
+buzz identity derive            # no mnemonic: prints a NEW `mnemonic`, once, and stores nothing
+
+# convert: any encoding gives the other two; an onion may be any case
+buzz identity convert 6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion
+buzz identity convert HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk
+buzz identity convert f036276246a75b9de3349ed42b15e232f6518fc20f5fcd4f1d64e81f9bd258f7
+# Expected (each): {"ed25519_pubkey":"f036…","onion_address":"6a3c…onion","solana_address":"HAgk14…"}
+buzz identity convert https://example.org
+# Expected: exit 1, {"error":"user_error","message":"invalid solana address: not base58",…}
+
+# sign / verify with the reference seed (public; use env, never a flag)
+export BUZZ_ED25519_SEED=37df573b3ac4ad5b522e064e25b63ea16bcbe79d449e81a0268d1047948bb445
+printf 'hello onion' | buzz identity sign -          # → {"ed25519_pubkey":…,"message":"hello onion","signature":"<128 hex>"}
+buzz identity verify 6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion \
+  'hello onion' "$SIGNATURE"                          # → {"ed25519_pubkey":…,"valid":true}
+buzz identity verify 6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion \
+  'hello oniom' "$SIGNATURE"                          # exit 1: {"valid":false}, then the error
+unset BUZZ_ED25519_SEED
+
+# a missing or malformed key is a key error, and the value is never echoed
+buzz identity sign x
+# Expected: exit 3, {"error":"key_error","message":"key error: no Ed25519 identity: set BUZZ_MNEMONIC or BUZZ_ED25519_SEED (see `buzz identity derive`)"}
+BUZZ_ED25519_SEED=hunter2 buzz identity sign x
+# Expected: exit 3, "…BUZZ_ED25519_SEED is not 64 hexadecimal characters" (never `hunter2`)
+```
+
+These need a relay and the CLI's Nostr key.
+
+```bash
+# your Nostr key beside your Ed25519 identity; the three are null without one
+BUZZ_ED25519_SEED=… buzz identity show
+# Expected: {"ed25519_pubkey":…,"nostr_pubkey":"npub1…","nostr_pubkey_hex":"<hex>","onion_address":…,"solana_address":…}
+
+# link, then read it back: both signatures are checked before an address shows
+buzz identity link                              # write result plus solana_address and onion_address
+buzz identity get --pubkey <your hex or npub>
+# Expected: {"created_at":N,"ed25519_pubkey":…,"event_id":"…","linked":true,"onion_address":…,"pubkey":"<hex>","solana_address":…,"verified":true}
+buzz identity get --pubkey <an author with no link>
+# Expected: {"linked":false,"pubkey":"<hex>"}
+buzz identity link                              # again: a newer link replaces the older one
+
+# the relay's onion, and whether the relay's own key signed it
+buzz tor status
+# Expected: {"onion_address":"…onion","relay_link":{"state":"verified"},"relay_url":"…","validates_identity_links":true,"your_onion_address":…|null}
+# relay_link.state is one of verified | mismatch | invalid | missing | unknown
+# (unknown: the relay's NIP-11 document names no `self` key to check against)
+
+# run a Tor node on this install: serves :8080 as your onion, links it, blocks until Ctrl-C
+# Needs outbound access to the Tor network. Reports progress on stderr.
+buzz tor serve 8080
+# Expected (stdout, once): {"link":{…write result…},"onion_address":"…onion","solana_address":"…","target":"127.0.0.1:8080"}
+```
+
 ---
 
 ## 7. Error Path Testing
@@ -647,3 +714,11 @@ buzz channels delete --channel "$FORUM_ID" | jq .
 | 62 | `users set-status` | ☐ | Text+emoji, text only, emoji-only (`--text ""`), `--clear`, `--clear` + `--text` → exit 1 |
 | 63 | `raw query` | ☐ | Single filter, filter array, stdin (`-`), non-object filter → exit 1 |
 | 64 | `raw publish` | ☐ | `--kind/--tag/--content`, `--event-json`, `auth` tag refused → exit 1 |
+| 65 | `identity derive` | ☐ | Local; pinned reference identity; generated mnemonic printed once; bad mnemonic → exit 1 |
+| 66 | `identity convert` | ☐ | Local; hex, Solana address and onion (any case) give the other two; not a key → exit 1 |
+| 67 | `identity sign` / `identity verify` | ☐ | Local; round trip; tampered message → `{"valid":false}`, exit 1; missing or bad key → exit 3, value never echoed |
+| 68 | `identity show` | ☐ | With and without an Ed25519 key configured |
+| 69 | `identity link` | ☐ | Second run replaces; `identity get` of another author |
+| 70 | `identity get` | ☐ | Own link `verified: true`; unlinked author `linked: false`; `--format compact` keeps the addresses |
+| 71 | `tor status` | ☐ | `onion_address` from NIP-11; `relay_link.state`; `your_onion_address` null and set |
+| 72 | `tor serve` | ☐ | Needs Tor egress; stdout once, progress on stderr; Ctrl-C stops |

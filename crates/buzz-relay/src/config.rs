@@ -109,6 +109,34 @@ impl std::fmt::Debug for KlipyConfig {
     }
 }
 
+/// Onion service configuration (`BUZZ_TOR`, `BUZZ_TOR_DIR`, `BUZZ_ONION_SEED`).
+///
+/// The seed is redacted from [`Debug`], so dumping [`Config`] cannot disclose it.
+#[derive(Clone)]
+pub struct TorConfig {
+    /// Host this relay as a Tor v3 onion. On unless `BUZZ_TOR` is `off`.
+    pub enabled: bool,
+    /// Directory for the Tor client's state, and for the onion identity key
+    /// when none is configured (`BUZZ_TOR_DIR`, default `./tor`).
+    pub dir: std::path::PathBuf,
+    /// The onion identity's Ed25519 seed as hexadecimal (`BUZZ_ONION_SEED`).
+    /// Absent means the relay generated or loaded the key from `dir`.
+    pub onion_seed: Option<String>,
+}
+
+impl std::fmt::Debug for TorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TorConfig")
+            .field("enabled", &self.enabled)
+            .field("dir", &self.dir)
+            .field(
+                "onion_seed",
+                &self.onion_seed.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
 /// Maximum configured jitter, leaving ten seconds of the hard-drain budget for
 /// WebSocket close-frame delivery after the final delayed cancellation.
 pub const MAX_DRAIN_JITTER_MS: u64 = 20_000;
@@ -310,6 +338,10 @@ pub struct Config {
     /// Canonical startup bootstrap is preserved. Changes require a restart.
     /// Set via `BUZZ_MULTI_COMMUNITY_RELAY=true|false`.
     pub multi_community_relay: bool,
+
+    /// Onion service: every relay hosts itself as a Tor v3 onion (NIP-EI)
+    /// unless `BUZZ_TOR=off`.
+    pub tor: TorConfig,
 
     /// Configured operator-listener identities and their HTTP(S) delivery URLs.
     pub operator_listener_delivery_urls: HashMap<String, url::Url>,
@@ -913,6 +945,29 @@ impl Config {
         let huddle_audio_available = std::env::var("BUZZ_HUDDLE_AUDIO_AVAILABLE")
             .map(|v| !(v == "false" || v == "0"))
             .unwrap_or(true);
+
+        // Onion service. On by default: a relay is reachable over Tor without
+        // an operator doing anything, and `BUZZ_TOR=off` opts out. A seed
+        // given explicitly is validated here, so a typo fails startup rather
+        // than silently minting a different onion. The value is never echoed.
+        let tor = TorConfig {
+            enabled: !std::env::var("BUZZ_TOR")
+                .is_ok_and(|value| value.trim().eq_ignore_ascii_case("off")),
+            dir: std::env::var("BUZZ_TOR_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|_| std::path::PathBuf::from("./tor")),
+            onion_seed: std::env::var("BUZZ_ONION_SEED")
+                .ok()
+                .map(|seed| seed.trim().to_owned())
+                .filter(|seed| !seed.is_empty()),
+        };
+        if let Some(seed) = tor.onion_seed.as_deref() {
+            if buzz_identity::Ed25519KeyPair::from_hex(seed).is_err() {
+                return Err(ConfigError::InvalidValue(
+                    "BUZZ_ONION_SEED must be 64 hexadecimal characters".to_owned(),
+                ));
+            }
+        }
 
         // Mesh opt-in: default OFF. Strict rollout no-regression — an image
         // upgrade with untouched env must not bind a new UDP port or write a
@@ -1641,6 +1696,7 @@ impl Config {
             relay_operator_api_origin,
             relay_operator_pubkeys,
             multi_community_relay,
+            tor,
             operator_listener_delivery_urls,
             storage_usage_delivery_url,
             opensearch,
@@ -3575,6 +3631,94 @@ mod tests {
             matches!(result, Err(ConfigError::InvalidValue(ref msg)) if msg.contains("BUZZ_GIT_REPO_PATH")),
             "expected InvalidValue mentioning BUZZ_GIT_REPO_PATH, got {result:?}"
         );
+    }
+    /// Owns the onion-service variables for one test and gives them back.
+    struct OnionEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl OnionEnv {
+        fn clear() -> Self {
+            const NAMES: [&str; 3] = ["BUZZ_TOR", "BUZZ_TOR_DIR", "BUZZ_ONION_SEED"];
+            let saved = NAMES
+                .iter()
+                .map(|name| (*name, std::env::var_os(name)))
+                .collect();
+            for name in NAMES {
+                std::env::remove_var(name);
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for OnionEnv {
+        fn drop(&mut self) {
+            for (name, value) in &self.0 {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    /// The onion service is on unless the operator opts out, and only `off`
+    /// (in any case or spacing) opts out: anything else must not silently
+    /// take a relay off Tor.
+    /// Mutation: default `enabled` to false, or match `off` exactly → RED.
+    #[test]
+    fn tor_is_on_unless_the_operator_opts_out() {
+        let _guards = env_guards();
+        let _env = OnionEnv::clear();
+        let unset = Config::from_env().expect("config").tor;
+        assert!(unset.enabled);
+        assert_eq!(unset.dir, std::path::PathBuf::from("./tor"));
+        assert!(unset.onion_seed.is_none());
+
+        for value in ["on", "yes", "OFF", " Off ", "0", ""] {
+            std::env::set_var("BUZZ_TOR", value);
+            let enabled = Config::from_env().expect("config").tor.enabled;
+            assert_eq!(
+                enabled,
+                !value.trim().eq_ignore_ascii_case("off"),
+                "{value:?}"
+            );
+        }
+
+        std::env::set_var("BUZZ_TOR_DIR", "/var/lib/buzz/tor");
+        assert_eq!(
+            Config::from_env().expect("config").tor.dir,
+            std::path::PathBuf::from("/var/lib/buzz/tor")
+        );
+    }
+
+    /// A configured onion seed has to be a seed, and is never written out:
+    /// not in the error that rejects it, and not in `Debug`.
+    /// Mutation: echo the value in the error, or skip the check → RED.
+    #[test]
+    fn an_onion_seed_is_checked_and_never_echoed() {
+        let _guards = env_guards();
+        let _env = OnionEnv::clear();
+        std::env::set_var(
+            "BUZZ_ONION_SEED",
+            "hunter2-hunter2-hunter2-hunter2-hunter2-hunter2-hu",
+        );
+        match Config::from_env() {
+            Err(ConfigError::InvalidValue(message)) => {
+                assert!(message.contains("BUZZ_ONION_SEED"), "{message}");
+                assert!(!message.contains("hunter2"), "{message}");
+            }
+            _ => panic!("a non-hex seed must refuse startup"),
+        }
+
+        let seed = buzz_identity::Ed25519KeyPair::generate().to_seed_hex();
+        std::env::set_var("BUZZ_ONION_SEED", &seed);
+        let config = Config::from_env().expect("a valid seed");
+        assert_eq!(config.tor.onion_seed.as_deref(), Some(seed.as_str()));
+        let debug = format!("{:?}", config.tor);
+        assert!(!debug.contains(&seed), "Debug wrote the seed");
+
+        // Blank means unset.
+        std::env::set_var("BUZZ_ONION_SEED", "   ");
+        assert!(Config::from_env().expect("config").tor.onion_seed.is_none());
     }
 }
 

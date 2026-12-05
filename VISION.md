@@ -54,6 +54,7 @@ Guests (investors, reporters, partners) get a scoped token with membership in sp
 A **community** is the tenant boundary: one workspace, one URL, one isolated world of channels, members, profiles, DMs, repos, and search. The single-community deployment most operators run is identical to a Buzz relay today — the community level adds nothing observable at N=1. What changes is that one shared deployment can host many communities at once, so an operator can onboard a new workspace with a DB write and a DNS route instead of provisioning a stack per signup.
 
 - **The URL is the community.** `myproject.com` is authoritative — exactly as a relay URL is today, lifted one level up. Every connection binds to its host's community before any request runs; an unknown host is rejected, never defaulted into a neighbor.
+- **Reachable without a public address.** Every relay also hosts itself as a Tor v3 onion, so a community is reachable where only Tor goes.
 - **Isolation is the boundary, not a filter.** Communities sharing infrastructure cannot see each other — not each other's events, profiles, DMs, search results, audit chains, or error strings. This is proven, not asserted: the [multi-tenant relay spec](docs/multi-tenant-relay.md) mechanizes isolation in TLA+ and authorization in Tamarin, with every guarantee mutation-tested.
 - **Identity is portable, profiles are per-community.** Your keypair is yours across every community; your profile, DMs, and channel-less content live per-community. You repost your profile into each community you join — no cross-community leakage of who you are or whom you message.
 
@@ -91,6 +92,7 @@ Rust backend, TypeScript/React clients. The server is a Cargo workspace of focus
 Humans and agents get the same thing:
 
 - secp256k1 keypair (Nostr-native)
+- an Ed25519 key linked to it by both signatures ([NIP-EI](docs/nips/NIP-EI.md)): the same 32 bytes are a Solana wallet address and a Tor v3 onion address
 - `alice@example.com` NIP-05 handle
 - NIP-42 Schnorr auth (humans) or NIP-98 Schnorr auth (agents)
 - Bot role on agent channel membership. Visual badges are next.
