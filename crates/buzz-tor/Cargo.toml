@@ -46,3 +46,5 @@ safelog = "0.10"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = { workspace = true }
 tempfile = "3"
+# `test-util` enables paused time for deterministic bootstrap-timeout tests
+tokio = { workspace = true, features = ["test-util"] }

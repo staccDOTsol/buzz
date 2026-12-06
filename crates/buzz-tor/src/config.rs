@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// How long one attempt to join the Tor network may take by default.
+/// How long one bounded wait on the client joining the Tor network may take
+/// by default.
 pub const DEFAULT_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
-/// How many attempts to join the Tor network a node makes before it gives up.
+/// How many bounded waits on the client joining the Tor network a node makes
+/// before it reports that it has stopped waiting.
 pub const DEFAULT_BOOTSTRAP_ATTEMPTS: u32 = 5;
 /// The most onion services one node hosts. Each costs its own circuits and
 /// periodic descriptor uploads.
@@ -24,9 +26,10 @@ pub struct TorNodeConfig {
     pub state_dir: PathBuf,
     /// Downloaded directory documents.
     pub cache_dir: PathBuf,
-    /// How long one attempt to join the network may take.
+    /// How long one bounded wait on the client joining the network may take.
     pub bootstrap_timeout: Duration,
-    /// How many attempts to make before the node reports [`crate::TorStatus::Failed`].
+    /// How many bounded waits to make before the node reports
+    /// [`crate::TorStatus::Failed`]. The client goes on joining either way.
     pub bootstrap_attempts: u32,
 }
 
@@ -42,8 +45,9 @@ impl TorNodeConfig {
         }
     }
 
-    /// Bound each bootstrap attempt to `timeout` and give up after `attempts`.
-    /// Both must be nonzero, or the node could never report a result.
+    /// Bound each wait for the network to `timeout` and stop waiting after
+    /// `attempts` of them. Both must be nonzero, or the node could never
+    /// report a result.
     pub fn bootstrap(mut self, timeout: Duration, attempts: u32) -> Result<Self, String> {
         if timeout.is_zero() {
             return Err("bootstrap timeout must be greater than zero".to_owned());

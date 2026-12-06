@@ -32,9 +32,10 @@ use tracing::{error, info, warn};
 use crate::config::TorConfig;
 use crate::state::AppState;
 
-/// How long one attempt to join the Tor network may take.
+/// How long one bounded wait on the Tor client joining the network may take.
 const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(30);
-/// How many attempts to join the network are made before the node gives up.
+/// How many bounded waits on the client joining the network the relay makes
+/// before `/_status` reports that it has stopped waiting.
 const BOOTSTRAP_ATTEMPTS: u32 = 3;
 /// Attempts to store the relay's identity link, spaced by the retry backoff.
 const LINK_ATTEMPTS: u32 = 5;

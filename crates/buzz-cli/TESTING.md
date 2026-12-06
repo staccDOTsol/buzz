@@ -578,6 +578,14 @@ buzz tor serve 8080
 #   tor: on the Tor network; onion …onion is starting
 #   tor: on the Tor network; onion …onion is reachable
 #   (later: … is degraded, when Tor reports a fault it is recovering from)
+# Where the network blocks Tor, each bounded wait ends instead (60 s by
+# default) and the command stops after the last, here after 324 s:
+#   tor: attempt 1 failed; retrying in 1175 ms
+#   tor: joining the Tor network (attempt 2)
+#   …
+#   tor: gave up joining the Tor network after 5 attempts
+# then exit 4: "could not join the Tor network; this onion is unreachable until
+# `buzz tor serve` is run again where Tor is reachable"
 # Check it from another Tor client, not from this process:
 #   curl --socks5-hostname 127.0.0.1:9150 http://…onion:8080/
 ```

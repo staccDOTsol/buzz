@@ -1,10 +1,12 @@
 //! The embedded Tor client: lifecycle, bootstrap supervision, and status.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arti_client::config::TorClientConfigBuilder;
-use arti_client::{HasKind, TorClient};
+use arti_client::TorClient;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -50,7 +52,9 @@ pub enum TorError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum TorStatus {
-    /// Joining the network; this is attempt number `attempt`.
+    /// Joining the network. This is attempt number `attempt`: one of the
+    /// bounded waits the node makes on the client's own joining, which goes
+    /// on across all of them.
     Bootstrapping {
         /// The attempt count, starting at 1.
         attempt: u32,
@@ -58,14 +62,17 @@ pub enum TorStatus {
     /// On the network. Each hosted onion reports its own progress from here,
     /// in [`OnionService::state`].
     Bootstrapped,
-    /// An attempt failed. The next begins after `delay_ms`.
+    /// A wait ended without joining. The next begins after `delay_ms`.
     Retrying {
-        /// The attempt that just failed.
+        /// The attempt that just ended.
         attempt: u32,
         /// Milliseconds until the next attempt.
         delay_ms: u64,
     },
-    /// Every attempt failed. Nothing is reachable until the node restarts.
+    /// Every attempt ended without joining. The client keeps joining in the
+    /// background, and this becomes [`Self::Bootstrapped`] if it gets
+    /// through; nothing is reachable until then. A node that is dropped here
+    /// stays here.
     Failed {
         /// How many attempts were made. Zero means the supervisor itself
         /// stopped before reporting a result.
@@ -103,12 +110,16 @@ impl TorNode {
     pub async fn start(config: TorNodeConfig) -> Result<Self, TorError> {
         let (status, status_rx) = watch::channel(TorStatus::Bootstrapping { attempt: 1 });
         let node = Self::create(&config, status_rx).await?;
-        let supervisor = tokio::spawn(supervise(
-            Arc::clone(&node.client),
-            config.bootstrap_timeout,
-            config.bootstrap_attempts,
-            status,
-        ));
+        let client = Arc::clone(&node.client);
+        let supervisor = tokio::spawn(async move {
+            join_with(
+                || async { client.bootstrap().await.map_err(|error| error.to_string()) },
+                config.bootstrap_timeout,
+                config.bootstrap_attempts,
+                status,
+            )
+            .await
+        });
         node.track([supervisor]);
         Ok(node)
     }
@@ -191,7 +202,8 @@ impl TorNode {
         self.status.clone()
     }
 
-    /// Resolve once the node is on the network, or when it has given up.
+    /// Resolve once the node is on the network, or when it has stopped
+    /// waiting to be.
     pub async fn bootstrapped(&self) -> Result<(), TorStatus> {
         let mut status = self.status.clone();
         loop {
@@ -226,29 +238,48 @@ impl Drop for TorNode {
     }
 }
 
-/// Join the Tor network, retrying with backoff until it works or the attempts
-/// run out. Reports each step on `status`; the final state is always either
-/// `Bootstrapped` or `Failed`.
-async fn supervise(
-    client: Arc<TorClient<TorRuntime>>,
+/// Join the Tor network, waiting on the client's bootstrap in `attempts`
+/// bounded stretches of at most `timeout` each, spaced by backoff. Reports
+/// each step on `status`.
+///
+/// One call to `bootstrap` is awaited to completion, whatever the stretches:
+/// a stretch that ends does not end the call. arti's bootstrap cannot be
+/// cancelled and called again. A call dropped while it waits leaves its
+/// download running, and the next call sees that download, answers "Attempted
+/// to bootstrap twice; ignoring." with success, and leaves the client off the
+/// network. Only a call that itself failed is made again.
+///
+/// When every stretch ends first, the status is [`TorStatus::Failed`], and it
+/// becomes [`TorStatus::Bootstrapped`] if the call gets through after all.
+async fn join_with<F, Fut>(
+    bootstrap: F,
     timeout: Duration,
     attempts: u32,
     status: watch::Sender<TorStatus>,
-) {
+) where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
     let mut backoff = Backoff::default();
+    let mut call: Option<Pin<Box<Fut>>> = None;
     for attempt in 1..=attempts {
+        let waiting = call.get_or_insert_with(|| Box::pin(bootstrap()));
         let _ = status.send(TorStatus::Bootstrapping { attempt });
-        match tokio::time::timeout(timeout, client.bootstrap()).await {
+        match tokio::time::timeout(timeout, waiting.as_mut()).await {
             Ok(Ok(())) => {
                 let _ = status.send(TorStatus::Bootstrapped);
                 return;
             }
-            Ok(Err(error)) => warn!(
-                attempt,
-                attempts,
-                kind = %error.kind(),
-                "Tor bootstrap attempt failed"
-            ),
+            Ok(Err(error)) => {
+                warn!(
+                    attempt,
+                    attempts,
+                    error = %error,
+                    "Tor bootstrap call failed"
+                );
+                // The call is over, so the next attempt makes a new one.
+                call = None;
+            }
             Err(_) => warn!(attempt, attempts, "Tor bootstrap attempt timed out"),
         }
         if attempt < attempts {
@@ -262,13 +293,28 @@ async fn supervise(
     }
     error!(
         attempts,
-        "Tor bootstrap failed on every attempt; no onion service is reachable"
+        "Tor bootstrap failed on every attempt; the client keeps joining in the background"
     );
     let _ = status.send(TorStatus::Failed { attempts });
+    // The last stretch ended, not the call: the client goes on joining, and the
+    // status has to say so if it gets through.
+    if let Some(call) = call {
+        match call.await {
+            Ok(()) => {
+                let _ = status.send(TorStatus::Bootstrapped);
+            }
+            Err(error) => warn!(
+                %error,
+                "Tor bootstrap call failed after every attempt timed out"
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
 
     use super::*;
@@ -293,6 +339,184 @@ mod tests {
             json,
             serde_json::json!({ "state": "retrying", "attempt": 2, "delay_ms": 1500 })
         );
+    }
+
+    /// A bootstrap call that behaves like arti's: the first one waits until
+    /// `through` says the client is on the network, and any later one answers
+    /// success at once, because the first one's download is still running.
+    fn arti_like(
+        calls: Arc<AtomicUsize>,
+        through: watch::Receiver<bool>,
+    ) -> impl Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> {
+        move || {
+            let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let mut through = through.clone();
+            Box::pin(async move {
+                if !first {
+                    return Ok(());
+                }
+                loop {
+                    if *through.borrow_and_update() {
+                        return Ok(());
+                    }
+                    through
+                        .changed()
+                        .await
+                        .map_err(|_| "the test stopped reporting".to_owned())?;
+                }
+            })
+        }
+    }
+
+    /// Join under `join_with` and return the supervisor, the status after
+    /// `for_seconds` of virtual time have run, and every state seen by then.
+    async fn joined_for<F, Fut>(
+        bootstrap: F,
+        timeout: Duration,
+        attempts: u32,
+        for_seconds: u64,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        watch::Receiver<TorStatus>,
+        Vec<TorStatus>,
+    )
+    where
+        F: Fn() -> Fut + Send + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let (status, mut seen) = watch::channel(TorStatus::Bootstrapping { attempt: 1 });
+        let supervisor = tokio::spawn(join_with(bootstrap, timeout, attempts, status));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(for_seconds);
+        let mut log = vec![*seen.borrow_and_update()];
+        while let Ok(Ok(())) = tokio::time::timeout_at(deadline, seen.changed()).await {
+            // A receiver keeps the latest value, so a state that was replaced
+            // before this task ran is not in `log`, and a repeated one is.
+            let state = *seen.borrow_and_update();
+            if log.last() != Some(&state) {
+                log.push(state);
+            }
+        }
+        (supervisor, seen, log)
+    }
+
+    /// Pin: a wait that ends does not end the call, and nothing short of the
+    /// call completing says the node is on the network.
+    ///
+    /// Mutation: call `bootstrap` again on each attempt, as a retry loop
+    /// naturally would → the arti-like second call answers success at once,
+    /// the call count is 2, and the log claims `Bootstrapped` before `through`
+    /// → RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_ends_neither_ends_the_call_nor_joins_the_network() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (through, through_rx) = watch::channel(false);
+        let (supervisor, mut seen, log) = joined_for(
+            arti_like(Arc::clone(&calls), through_rx),
+            Duration::from_secs(30),
+            3,
+            200,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a call was made again");
+        assert_eq!(
+            log.last(),
+            Some(&TorStatus::Failed { attempts: 3 }),
+            "{log:?}"
+        );
+        assert!(!log.contains(&TorStatus::Bootstrapped), "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|state| matches!(state, TorStatus::Retrying { .. }))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        assert!(!supervisor.is_finished(), "the call is still out there");
+
+        // The client gets through after every wait ended: the status says so.
+        through.send(true).expect("a supervisor");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while *seen.borrow() != TorStatus::Bootstrapped {
+            tokio::time::timeout_at(deadline, seen.changed())
+                .await
+                .expect("the late join is reported")
+                .expect("a supervisor");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "still one call");
+        supervisor.await.expect("the supervisor ends");
+    }
+
+    /// Pin: a join slower than one wait is still the first call, reported on
+    /// the wait during which it completes.
+    ///
+    /// Mutation: call `bootstrap` again on each attempt → the count is 2, and
+    /// `Bootstrapped` arrives during the first wait after the timeout rather
+    /// than at the 45th second → RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_join_is_reported_on_a_later_wait_from_the_same_call() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (through, through_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(45)).await;
+            let _ = through.send(true);
+        });
+        let (supervisor, seen, log) = joined_for(
+            arti_like(Arc::clone(&calls), through_rx),
+            Duration::from_secs(30),
+            3,
+            60,
+        )
+        .await;
+        assert_eq!(*seen.borrow(), TorStatus::Bootstrapped);
+        assert_eq!(log.last(), Some(&TorStatus::Bootstrapped), "{log:?}");
+        assert_eq!(
+            log.iter()
+                .filter(|state| matches!(state, TorStatus::Bootstrapping { .. }))
+                .count(),
+            2,
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|state| matches!(state, TorStatus::Retrying { attempt: 1, .. })),
+            "{log:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a call was made again");
+        assert!(supervisor.is_finished(), "nothing is left to wait for");
+    }
+
+    /// Pin: a call the client itself gave up is made again on the next
+    /// attempt, because that call is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_failed_is_made_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bootstrap = {
+            let calls = Arc::clone(&calls);
+            move || {
+                let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    if first {
+                        Err("cannot advance the directory state".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        };
+        let (supervisor, seen, log) = joined_for(bootstrap, Duration::from_secs(30), 3, 60).await;
+        assert_eq!(*seen.borrow(), TorStatus::Bootstrapped);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the failed call was not made again"
+        );
+        assert_eq!(log.first(), Some(&TorStatus::Bootstrapping { attempt: 1 }));
+        assert!(
+            log.iter()
+                .any(|state| matches!(state, TorStatus::Retrying { attempt: 1, .. })),
+            "{log:?}"
+        );
+        assert!(supervisor.is_finished());
     }
 
     /// Offline: the address we derive and the address arti derives from one

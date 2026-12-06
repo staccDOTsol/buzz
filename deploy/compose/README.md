@@ -47,7 +47,10 @@ image tag, then run `./run.sh upgrade`. For rolling test builds, set
   state (`service`: `starting`, `reachable`, `degraded` or `down`); the relay
   is reachable over its onion once `service` is `reachable`, which can take a
   minute or more after the client is on the network. If the onion could not
-  be hosted, `service` is `down` and `error` says why.
+  be hosted, `service` is `down` and `error` says why. `bootstrap` reads
+  `bootstrapped` only once the client is on the Tor network; where the network
+  does not let it join, it reads `failed` after about 90 seconds, and the
+  client goes on trying.
   Set `BUZZ_TOR=off` in `.env` to opt out, or `BUZZ_ONION_SEED` (64 hex
   characters, the Ed25519 seed) to pin the key instead of storing it on the
   volume.

@@ -513,6 +513,11 @@ and `down` with the reason under `error` when hosting failed, as when
 logs the same reason. With Tor off, `/_status` reports `onion` as
 `{"enabled": false}`.
 
+`bootstrap` reads `bootstrapped` only once the Tor client is on the network.
+Where the network does not let it join, it reads `failed` after three bounded
+waits of 30 seconds each, and the client goes on trying: `bootstrap` returns to
+`bootstrapped`, and the onion becomes reachable, if the network lets it.
+
 The chart exposes narrow extension points for init containers, volumes, relay
 volume mounts, and image command/argument overrides. `extraManifests` creates
 independent Kubernetes resources but cannot modify the chart-managed relay
