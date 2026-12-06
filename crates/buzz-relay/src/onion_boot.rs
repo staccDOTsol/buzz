@@ -26,7 +26,7 @@ use std::time::Duration;
 use buzz_core::kind::KIND_ED25519_IDENTITY;
 use buzz_core::TenantContext;
 use buzz_identity::Ed25519KeyPair;
-use buzz_tor::{TorNode, TorNodeConfig, TorStatus};
+use buzz_tor::{OnionState, TorNode, TorNodeConfig, TorStatus};
 use tracing::{error, info, warn};
 
 use crate::config::TorConfig;
@@ -44,32 +44,37 @@ const IDENTITY_FILE: &str = "onion_identity";
 const SERVICE_NICKNAME: &str = "relay";
 
 /// The relay's onion as request handling sees it: its address, the community
-/// it serves, whether the relay's identity link is published, and how far the
-/// Tor client has got.
+/// it serves, whether the relay's identity link is published, how far the
+/// Tor client has got, and how far the hosted service has got.
 ///
-/// It holds no client, only the client's progress channel, so admission, host
-/// resolution and the NIP-11 document read it without a Tor network.
+/// It holds no client and no service, only their progress channels, so
+/// admission, host resolution and the NIP-11 document read it without a Tor
+/// network.
 #[derive(Clone, Debug)]
 pub struct OnionService {
     onion_address: String,
     community: Option<buzz_core::CommunityId>,
     link_published: Arc<AtomicBool>,
     bootstrap: tokio::sync::watch::Receiver<TorStatus>,
+    hosted: tokio::sync::watch::Receiver<OnionState>,
 }
 
 impl OnionService {
     /// A service at `onion_address` that serves `community`, reporting
-    /// `bootstrap` as its progress joining the Tor network.
+    /// `bootstrap` as its progress joining the Tor network and `hosted` as
+    /// the state of the service itself.
     pub(crate) fn new(
         onion_address: impl Into<String>,
         community: Option<buzz_core::CommunityId>,
         bootstrap: tokio::sync::watch::Receiver<TorStatus>,
+        hosted: tokio::sync::watch::Receiver<OnionState>,
     ) -> Self {
         Self {
             onion_address: onion_address.into(),
             community,
             link_published: Arc::new(AtomicBool::new(false)),
             bootstrap,
+            hosted,
         }
     }
 
@@ -118,12 +123,20 @@ impl OnionService {
         *self.bootstrap.borrow()
     }
 
+    /// Where the hosted service is between starting and being reached. The
+    /// client can be on the network while the service is not up yet.
+    #[must_use]
+    pub fn hosted(&self) -> OnionState {
+        *self.hosted.borrow()
+    }
+
     /// The `/_status` view of the onion service.
     #[must_use]
     pub fn status_payload(&self) -> serde_json::Value {
         serde_json::json!({
             "onion": self.onion_address,
             "bootstrap": self.status(),
+            "service": self.hosted(),
             "identity_link_published": self.link_published(),
         })
     }
@@ -181,6 +194,7 @@ pub async fn boot_onion(
         hosted.onion_address(),
         deployment_community.map(|tenant| tenant.community()),
         node.bootstrap_progress(),
+        hosted.progress(),
     );
     info!(
         onion = %service.onion_address(),
@@ -370,18 +384,22 @@ async fn store_relay_link(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{OnionService, TorStatus};
+    use buzz_tor::OnionState;
 
     /// The onion of the pinned NIP-EI test identity.
     pub(crate) const ONION: &str = "6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion";
 
-    /// A service as `boot_onion` builds one, minus the Tor client.
+    /// A service as `boot_onion` builds one, minus the Tor client and the
+    /// hosted service: nothing runs behind it.
     pub(crate) fn hosted(community: Option<uuid::Uuid>) -> OnionService {
         let (_progress, progress) =
             tokio::sync::watch::channel(TorStatus::Bootstrapping { attempt: 1 });
+        let (_state, state) = tokio::sync::watch::channel(OnionState::Down);
         OnionService::new(
             ONION,
             community.map(buzz_core::CommunityId::from_uuid),
             progress,
+            state,
         )
     }
 }
@@ -451,6 +469,7 @@ mod tests {
             Some(buzz_core::CommunityId::from_uuid(community))
         );
         assert_eq!(service.status(), TorStatus::Bootstrapping { attempt: 1 });
+        assert_eq!(service.hosted(), OnionState::Down);
         assert!(!service.link_published());
 
         // The link publisher holds a clone of the service `main` stored.
@@ -461,6 +480,28 @@ mod tests {
         assert_eq!(payload["identity_link_published"], true);
         assert_eq!(payload["bootstrap"]["state"], "bootstrapping");
         assert_eq!(payload["bootstrap"]["attempt"], 1);
+        assert_eq!(payload["service"], "down");
+    }
+
+    /// Mutation: report the client's progress as the service's → `/_status`
+    /// says the onion is up while the service behind it is not → RED.
+    #[tokio::test]
+    async fn a_bootstrapped_client_does_not_make_the_service_reachable() {
+        let (progress, bootstrap) =
+            tokio::sync::watch::channel(TorStatus::Bootstrapping { attempt: 1 });
+        let (state, hosted) = tokio::sync::watch::channel(OnionState::Starting);
+        let service = OnionService::new(ONION, None, bootstrap, hosted);
+
+        progress.send(TorStatus::Bootstrapped).expect("a receiver");
+        assert_eq!(
+            service.status_payload()["bootstrap"]["state"],
+            "bootstrapped"
+        );
+        assert_eq!(service.status_payload()["service"], "starting");
+
+        state.send(OnionState::Reachable).expect("a receiver");
+        assert_eq!(service.hosted(), OnionState::Reachable);
+        assert_eq!(service.status_payload()["service"], "reachable");
     }
 
     #[test]
@@ -469,7 +510,8 @@ mod tests {
             attempt: 2,
             delay_ms: 1500,
         });
-        let service = OnionService::new(ONION, None, receiver);
+        let (_state, state) = tokio::sync::watch::channel(OnionState::Reachable);
+        let service = OnionService::new(ONION, None, receiver, state);
         progress.send(TorStatus::Bootstrapped).expect("a receiver");
         // The relay's state can outlive the client; the last state stands.
         drop(progress);
@@ -478,11 +520,13 @@ mod tests {
             service.status_payload()["bootstrap"]["state"],
             "bootstrapped"
         );
+        assert_eq!(service.hosted(), OnionState::Reachable);
     }
 
     /// Boots the relay's onion the way `main` does, against the real Tor
     /// network: the configured seed decides the address, the listener is
-    /// hosted, and the node joins the network.
+    /// hosted, the node joins the network, and Tor reports the service
+    /// reachable.
     ///
     /// Ignored by default: it needs outbound access to Tor. Run with
     /// `cargo test -p buzz-relay --lib onion_boot -- --ignored`.
@@ -518,12 +562,14 @@ mod tests {
         assert_eq!(service.community(), None);
         assert!(!service.link_published());
         assert!(matches!(service.status(), TorStatus::Bootstrapping { .. }));
+        assert_eq!(service.hosted(), OnionState::Starting);
 
         // The service `main` stores is the one the handle serves.
         state.onion.set(service).expect("set once");
+        let onion = state.onion().expect("set");
         let joined = tokio::time::timeout(Duration::from_secs(120), async {
             loop {
-                match state.onion().expect("set").status() {
+                match onion.status() {
                     TorStatus::Bootstrapped => break,
                     TorStatus::Failed { attempts } => {
                         panic!("Tor gave up after {attempts} attempts")
@@ -538,12 +584,25 @@ mod tests {
         assert!(
             joined.is_ok(),
             "the node did not join the Tor network in 120s: {:?}",
-            state.onion().expect("set").status()
+            onion.status()
         );
-        assert_eq!(
-            state.onion().expect("set").status_payload()["bootstrap"]["state"],
-            "bootstrapped"
+        assert_eq!(onion.status_payload()["bootstrap"]["state"], "bootstrapped");
+
+        // Being on the network is not hosting: the service is up only once
+        // Tor says its introduction points and descriptor are. On a slow
+        // network that takes a minute and more after the client is on.
+        let reachable = tokio::time::timeout(Duration::from_secs(180), async {
+            while onion.hosted() != OnionState::Reachable {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+        .await;
+        assert!(
+            reachable.is_ok(),
+            "the service did not become reachable in 180s: {}",
+            onion.status_payload()
         );
+        assert_eq!(onion.status_payload()["service"], "reachable");
     }
 
     fn temp_tor_dir() -> (tempfile::TempDir, TorConfig) {

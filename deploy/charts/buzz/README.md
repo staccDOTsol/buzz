@@ -499,8 +499,13 @@ address survives a restart, and both go through `relay.extraEnv`:
   on it.
 
 The relay needs outbound access to the Tor network to serve the onion. It
-starts and passes readiness without one; `/_status` reports the onion's
-bootstrap state under `onion`.
+starts and passes readiness without one. `/_status` reports two things under
+`onion`: `bootstrap`, how far the Tor client has got joining the network, and
+`service`, the onion service's own state of `starting`, `reachable`,
+`degraded` or `down`. The relay can be reached over its onion only while
+`service` is `reachable` or `degraded`; a client that is on the network
+(`bootstrap` `bootstrapped`) does not by itself mean the onion is up, and
+reaching `reachable` can take a minute or more after that on a slow network.
 
 The chart exposes narrow extension points for init containers, volumes, relay
 volume mounts, and image command/argument overrides. `extraManifests` creates

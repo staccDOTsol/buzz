@@ -30,4 +30,4 @@ pub use config::{
 };
 pub use node::{TorError, TorNode, TorStatus};
 pub use retry::Backoff;
-pub use service::OnionService;
+pub use service::{OnionService, OnionState};

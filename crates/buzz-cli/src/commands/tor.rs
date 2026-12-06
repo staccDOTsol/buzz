@@ -192,13 +192,14 @@ async fn serve(client: &BuzzClient, port: u16) -> Result<(), CliError> {
     let mut last = String::new();
     loop {
         let status = node.status();
+        // The client being on the network is not the onion being up: the
+        // service reports its own state from there.
         let line = match status {
-            TorStatus::Bootstrapped => {
-                let published = service
-                    .published_onion_address()
-                    .unwrap_or_else(|| "pending".to_owned());
-                format!("on the Tor network; onion {published}\n")
-            }
+            TorStatus::Bootstrapped => format!(
+                "on the Tor network; onion {} is {}\n",
+                service.onion_address(),
+                service.state()
+            ),
             TorStatus::Bootstrapping { attempt } => {
                 format!("joining the Tor network (attempt {attempt})\n")
             }

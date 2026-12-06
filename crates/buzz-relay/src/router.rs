@@ -5266,6 +5266,7 @@ mod tests {
             json!({
                 "onion": ONION,
                 "bootstrap": { "state": "bootstrapping", "attempt": 1 },
+                "service": "down",
                 "identity_link_published": false,
             })
         );

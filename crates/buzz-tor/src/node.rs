@@ -1,6 +1,5 @@
 //! The embedded Tor client: lifecycle, bootstrap supervision, and status.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use tracing::{error, warn};
 
 use crate::config::{TorNodeConfig, MAX_ONION_SERVICES};
 use crate::retry::Backoff;
-use crate::service::{host_service, OnionService};
+use crate::service::{host_service, OnionService, Running};
 
 /// The async runtime arti runs on: tokio with rustls.
 pub type TorRuntime = TokioRustlsRuntime;
@@ -56,7 +55,8 @@ pub enum TorStatus {
         /// The attempt count, starting at 1.
         attempt: u32,
     },
-    /// On the network. Onion services are reachable and stay so.
+    /// On the network. Each hosted onion reports its own progress from here,
+    /// in [`OnionService::state`].
     Bootstrapped,
     /// An attempt failed. The next begins after `delay_ms`.
     Retrying {
@@ -82,17 +82,43 @@ pub enum TorStatus {
 ///
 /// A node holds its services' state for the life of the process: start one
 /// node per state directory per process, the way a relay restart does.
+///
+/// The node also holds the services themselves. One stays up for exactly as
+/// long as the node does, whatever a caller does with the
+/// [`OnionService`] describing it.
 pub struct TorNode {
     client: Arc<TorClient<TorRuntime>>,
     runtime: TorRuntime,
     status: watch::Receiver<TorStatus>,
+    /// What keeps the node's work going: the bootstrap supervisor, and each
+    /// service's forwarder.
     tasks: Mutex<Vec<JoinHandle<()>>>,
-    hosted: AtomicUsize,
+    /// Every service this node hosts. Dropping the node drops these, and that
+    /// is what ends a service.
+    services: Mutex<Vec<Running>>,
 }
 
 impl TorNode {
     /// Create the client and begin joining the Tor network in the background.
     pub async fn start(config: TorNodeConfig) -> Result<Self, TorError> {
+        let (status, status_rx) = watch::channel(TorStatus::Bootstrapping { attempt: 1 });
+        let node = Self::create(&config, status_rx).await?;
+        let supervisor = tokio::spawn(supervise(
+            Arc::clone(&node.client),
+            config.bootstrap_timeout,
+            config.bootstrap_attempts,
+            status,
+        ));
+        node.track([supervisor]);
+        Ok(node)
+    }
+
+    /// Create the client. It makes no connection until something joins the
+    /// network for it, and reports `status` unchanged.
+    async fn create(
+        config: &TorNodeConfig,
+        status: watch::Receiver<TorStatus>,
+    ) -> Result<Self, TorError> {
         let mut builder =
             TorClientConfigBuilder::from_directories(&config.state_dir, &config.cache_dir);
         // An in-memory keystore: each service is handed its identity key
@@ -114,53 +140,42 @@ impl TorNode {
             .await
             .map_err(|error| TorError::Client(error.to_string()))?;
 
-        let (status, status_rx) = watch::channel(TorStatus::Bootstrapping { attempt: 1 });
-        let supervisor = tokio::spawn(supervise(
-            Arc::clone(&client),
-            config.bootstrap_timeout,
-            config.bootstrap_attempts,
-            status,
-        ));
         Ok(Self {
             client,
             runtime,
-            status: status_rx,
-            tasks: Mutex::new(vec![supervisor]),
-            hosted: AtomicUsize::new(0),
+            status,
+            tasks: Mutex::new(Vec::new()),
+            services: Mutex::new(Vec::new()),
         })
     }
 
     /// Host every port of `identity`'s onion address at the local `target`.
     ///
-    /// The service runs until the node drops. Its address is known at once,
-    /// before the network is joined: it is derived from the key alone.
+    /// The service runs until the node is dropped, however the returned
+    /// service is used or dropped. Its address is known at once, before the
+    /// network is joined: it is derived from the key alone.
     pub fn host(
         &self,
         identity: &buzz_identity::Ed25519KeyPair,
         target: std::net::SocketAddr,
         nickname: &str,
     ) -> Result<OnionService, TorError> {
-        // Take a slot before launching, so two callers cannot both pass the cap.
-        if self.hosted.fetch_add(1, Ordering::AcqRel) >= MAX_ONION_SERVICES {
-            self.hosted.fetch_sub(1, Ordering::AcqRel);
+        // One lock takes the slot and keeps what fills it, so the node never
+        // hosts past the cap and never loses a service by forgetting it.
+        let mut services = self.services.lock().unwrap_or_else(PoisonError::into_inner);
+        if services.len() >= MAX_ONION_SERVICES {
             return Err(TorError::AtCapacity);
         }
-        match host_service(
+        let hosted = host_service(
             &self.client,
             self.runtime.clone(),
             identity,
             target,
             nickname,
-        ) {
-            Ok(forward) => {
-                self.track(forward.task);
-                Ok(forward.service)
-            }
-            Err(error) => {
-                self.hosted.fetch_sub(1, Ordering::AcqRel);
-                Err(error)
-            }
-        }
+        )?;
+        self.track([hosted.forward]);
+        services.push(hosted.running);
+        Ok(hosted.view)
     }
 
     /// The latest known progress joining the network.
@@ -193,12 +208,12 @@ impl TorNode {
         }
     }
 
-    /// Keep a background task alive for as long as the node.
-    fn track(&self, task: JoinHandle<()>) {
+    /// Keep background tasks alive for as long as the node.
+    fn track(&self, tasks: impl IntoIterator<Item = JoinHandle<()>>) {
         self.tasks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(task);
+            .extend(tasks);
     }
 }
 
@@ -257,6 +272,7 @@ mod tests {
     use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
 
     use super::*;
+    use crate::OnionState;
 
     #[test]
     fn the_latest_status_wins() {
@@ -294,6 +310,80 @@ mod tests {
                     .to_string();
             assert_eq!(arti, identity.public_key().onion_address());
         }
+    }
+
+    /// Wait for a hosted onion to reach `state`. Returns the state it was
+    /// last seen in if it does not within `within`, or if nothing reports on
+    /// it any more.
+    async fn reaches(
+        progress: &mut watch::Receiver<OnionState>,
+        state: OnionState,
+        within: Duration,
+    ) -> Result<(), OnionState> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let seen = *progress.borrow_and_update();
+            if seen == state {
+                return Ok(());
+            }
+            match tokio::time::timeout_at(deadline, progress.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return Err(seen),
+            }
+        }
+    }
+
+    /// A node that never joins the network. A service it hosts can do no more
+    /// than start and wait for a directory, which is all these tests need.
+    async fn offline_node(dirs: &std::path::Path) -> TorNode {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = TorNodeConfig::new(dirs.join("state"), dirs.join("cache"));
+        TorNode::create(
+            &config,
+            watch::channel(TorStatus::Bootstrapping { attempt: 1 }).1,
+        )
+        .await
+        .expect("a client")
+    }
+
+    /// The relay keeps the address and a receiver of the state, not the
+    /// service it was handed. Losing the service must not lose the onion:
+    /// only the node ends it.
+    #[tokio::test]
+    async fn a_hosted_onion_ends_with_the_node_not_with_the_handle() {
+        let dirs = tempfile::tempdir().expect("temp dir");
+        let node = offline_node(dirs.path()).await;
+        let identity = buzz_identity::Ed25519KeyPair::from_seed([7u8; 32]);
+        let target: std::net::SocketAddr = "127.0.0.1:18099".parse().expect("addr");
+        let service = node.host(&identity, target, "relay").expect("hosted");
+        assert_eq!(service.state(), OnionState::Starting);
+        let mut state = service.progress();
+        drop(service);
+        // Let anything that would end the service take its turn before reading.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*state.borrow(), OnionState::Starting, "with the node alive");
+        drop(node);
+        assert_eq!(
+            reaches(&mut state, OnionState::Down, Duration::from_secs(30)).await,
+            Ok(()),
+            "with the node gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_node_hosts_no_more_onions_than_the_cap() {
+        let dirs = tempfile::tempdir().expect("temp dir");
+        let node = offline_node(dirs.path()).await;
+        let identity = buzz_identity::Ed25519KeyPair::from_seed([7u8; 32]);
+        let target: std::net::SocketAddr = "127.0.0.1:18099".parse().expect("addr");
+        for hosted in 0..MAX_ONION_SERVICES {
+            node.host(&identity, target, &format!("relay-{hosted}"))
+                .expect("within the cap");
+        }
+        assert!(matches!(
+            node.host(&identity, target, "one-too-many"),
+            Err(TorError::AtCapacity)
+        ));
     }
 
     /// Joins the real Tor network, hosts a local port, then does it again in a
@@ -336,8 +426,8 @@ mod tests {
         }
     }
 
-    /// Start a node in `dirs`, host an onion, join the network, and check that
-    /// arti publishes the address our key derives.
+    /// Start a node in `dirs`, host an onion, join the network, and wait for
+    /// Tor to report the service reachable.
     async fn live_phase(dirs: &std::path::Path) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let node = TorNode::start(TorNodeConfig::new(dirs.join("state"), dirs.join("cache")))
@@ -356,17 +446,15 @@ mod tests {
             .expect("bootstrap within 90s")
             .expect("bootstrapped");
         assert_eq!(node.status(), TorStatus::Bootstrapped);
-        let mut published = None;
-        for _ in 0..40 {
-            published = service.published_onion_address();
-            if published.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+        // `Reachable` is Tor's own report that its introduction points are up
+        // and its descriptor is published. On a slow network that takes a
+        // minute and more after the client is on the network.
+        let mut state = service.progress();
         assert_eq!(
-            published.as_deref(),
-            Some(identity.public_key().onion_address().as_str())
+            reaches(&mut state, OnionState::Reachable, Duration::from_secs(180)).await,
+            Ok(()),
+            "once the node is on the network"
         );
+        assert_eq!(service.state(), OnionState::Reachable);
     }
 }

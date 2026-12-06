@@ -571,6 +571,14 @@ buzz tor status
 # Needs outbound access to the Tor network. Reports progress on stderr.
 buzz tor serve 8080
 # Expected (stdout, once): {"link":{…write result…},"onion_address":"…onion","solana_address":"…","target":"127.0.0.1:8080"}
+# Expected (stderr, a line for each change; the onion is served once it reads reachable,
+# which can take a minute or more after the node is on the network):
+#   tor: joining the Tor network (attempt 1)
+#   tor: on the Tor network; onion …onion is starting
+#   tor: on the Tor network; onion …onion is reachable
+#   (later: … is degraded, when Tor reports a fault it is recovering from)
+# Check it from another Tor client, not from this process:
+#   curl --socks5-hostname 127.0.0.1:9150 http://…onion:8080/
 ```
 
 ---

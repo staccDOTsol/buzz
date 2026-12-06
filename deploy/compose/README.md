@@ -42,6 +42,11 @@ image tag, then run `./run.sh upgrade`. For rolling test builds, set
   `buzz-tor-data` volume (`BUZZ_TOR_DIR=/data/tor`), so the onion survives a
   recreated container; back that volume up with the others. The relay needs
   outbound access to the Tor network to serve it, and stays up without one.
+  `/_status` (port 8080 inside the `relay` container) reports under `onion`
+  how far the Tor client has got (`bootstrap`) and the onion service's own
+  state (`service`: `starting`, `reachable`, `degraded` or `down`); the relay
+  is reachable over its onion once `service` is `reachable`, which can take a
+  minute or more after the client is on the network.
   Set `BUZZ_TOR=off` in `.env` to opt out, or `BUZZ_ONION_SEED` (64 hex
   characters, the Ed25519 seed) to pin the key instead of storing it on the
   volume.
