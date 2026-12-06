@@ -93,15 +93,18 @@ fn derive(
     // A mnemonic given on the command line or on stdin is already known to
     // the caller, so it and the Nostr key behind it are never echoed.
     let generated = mnemonic.is_none();
+    // Both failures are bad input — a mnemonic the caller passed, or a `--words`
+    // count BIP-39 has no list for — so they are usage errors. The detail is
+    // bip39's, which names a word's position and never the words themselves.
     let mnemonic = match mnemonic {
         Some(mnemonic) => read_input(mnemonic)?,
         None => Ed25519Identity::generate(words, passphrase)
-            .map_err(|e| CliError::Other(format!("{e}")))?
+            .map_err(|e| CliError::Usage(format!("{e}")))?
             .0
             .to_string(),
     };
     let identity = Ed25519Identity::from_mnemonic(&mnemonic, passphrase, account)
-        .map_err(|e| CliError::Other(format!("{e}")))?;
+        .map_err(|e| CliError::Usage(format!("{e}")))?;
     // NIP-06 reads the same seed at m/44'/1237'/0'/0/0, so the mnemonic the
     // wallet and onion come from is also the one this Nostr key comes from.
     let nostr = Keys::from_mnemonic(mnemonic.as_str(), Some(passphrase))
@@ -402,8 +405,48 @@ mod tests {
 
     #[test]
     fn derive_reports_an_invalid_mnemonic() {
-        assert!(run(&derive_cmd(Some("not a mnemonic"))).1.is_err());
-        assert!(run(&derive_cmd(Some(""))).1.is_err());
+        // A bad mnemonic is the caller's input to fix, not a failure of the
+        // command: an input error, and one that does not echo the words: the
+        // wrong word count, an unknown word, and the reference phrase with its
+        // checksum word replaced.
+        for mnemonic in [
+            "zoo zebra zinc",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon zoo",
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon",
+        ] {
+            match run(&derive_cmd(Some(mnemonic))).1 {
+                Err(CliError::Usage(message)) => {
+                    assert!(message.starts_with("invalid mnemonic: "), "{message}");
+                    for word in mnemonic.split_whitespace() {
+                        assert!(!message.contains(word), "{message}");
+                    }
+                }
+                other => panic!("expected a usage error for {mnemonic:?}, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            run(&derive_cmd(Some(""))).1,
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn derive_refuses_a_word_count_bip39_has_no_list_for() {
+        let cmd = |words| IdentityCmd::Derive {
+            mnemonic: None,
+            passphrase: String::new(),
+            account: 0,
+            words,
+        };
+        for words in [0, 13, 27] {
+            assert!(
+                matches!(run(&cmd(words)).1, Err(CliError::Usage(_))),
+                "{words} words"
+            );
+        }
+        for words in [12, 15, 18, 21, 24] {
+            run(&cmd(words)).1.expect("a word count with a BIP-39 list");
+        }
     }
 
     #[test]

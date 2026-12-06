@@ -521,6 +521,11 @@ printf '%s' "abandon abandon abandon abandon abandon abandon abandon abandon aba
   | buzz identity derive --mnemonic -
 # Expected: {"ed25519_pubkey":"f036276246a75b9de3349ed42b15e232f6518fc20f5fcd4f1d64e81f9bd258f7","nostr_pubkey":"npub1…","onion_address":"6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion","solana_address":"HAgk14JpMQLgt6rVgv7cBQFJWFto5Dqxi472uT3DKpqk"}
 buzz identity derive            # no mnemonic: prints a NEW `mnemonic`, once, and stores nothing
+# a bad mnemonic or word count is an input error, and no word of it is echoed
+buzz identity derive --mnemonic "zoo zebra zinc"
+# Expected: exit 1, {"error":"user_error","message":"invalid mnemonic: mnemonic has an invalid word count: 3. Word count must be 12, 15, 18, 21, or 24"}
+buzz identity derive --words 13
+# Expected: exit 1, {"error":"user_error","message":"invalid mnemonic: word count must be 12, 15, 18, 21, or 24"}
 
 # convert: any encoding gives the other two; an onion may be any case
 buzz identity convert 6a3coysgu5nz3yzut3kcwfpcgl3fdd6cb5p42ty5mtub7g6sld35qlid.onion
