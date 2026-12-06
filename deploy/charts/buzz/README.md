@@ -507,6 +507,12 @@ starts and passes readiness without one. `/_status` reports two things under
 (`bootstrap` `bootstrapped`) does not by itself mean the onion is up, and
 reaching `reachable` can take a minute or more after that on a slow network.
 
+With Tor on, `service` is always there: `starting` until the onion is hosted,
+and `down` with the reason under `error` when hosting failed, as when
+`BUZZ_TOR_DIR` cannot be written. The relay then serves without its onion and
+logs the same reason. With Tor off, `/_status` reports `onion` as
+`{"enabled": false}`.
+
 The chart exposes narrow extension points for init containers, volumes, relay
 volume mounts, and image command/argument overrides. `extraManifests` creates
 independent Kubernetes resources but cannot modify the chart-managed relay

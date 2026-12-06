@@ -1265,9 +1265,20 @@ async fn status_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
         chrono::Utc::now(),
         state.config.partition_audit_interval,
     );
-    payload["onion"] = match state.onion() {
-        Some(onion) => onion.status_payload(),
-        None => json!({ "enabled": state.config.tor.enabled }),
+    // With Tor on, `service` is always there: `starting` until the onion is
+    // hosted, `down` with the reason when hosting failed.
+    payload["onion"] = match (state.onion(), state.onion_failure()) {
+        (Some(onion), _) => onion.status_payload(),
+        (None, Some(error)) => json!({
+            "enabled": state.config.tor.enabled,
+            "service": "down",
+            "error": error,
+        }),
+        (None, None) if state.config.tor.enabled => json!({
+            "enabled": true,
+            "service": "starting",
+        }),
+        (None, None) => json!({ "enabled": false }),
     };
     Json(payload)
 }
@@ -5233,9 +5244,10 @@ mod tests {
         assert_eq!(verifier.calls(), 1);
     }
 
-    /// `/_status` says whether Tor is on before an onion is hosted, and
-    /// reports the hosted onion after.
-    /// Mutation: drop the `onion` key from `status_handler` → RED.
+    /// `/_status` says whether Tor is on before an onion is hosted, reports the
+    /// hosted onion after, and says why none is hosted when hosting failed.
+    /// Mutation: drop the `onion` key from `status_handler` → RED; report a
+    /// failed start as a bare `enabled` → RED on the last assertion.
     #[tokio::test]
     async fn status_reports_tor_and_the_hosted_onion() {
         use crate::onion_boot::test_support::{hosted, ONION};
@@ -5247,17 +5259,27 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&bytes).expect("status JSON")["onion"]
                 .clone()
         }
+        async fn state_with_tor(enabled: bool) -> Arc<AppState> {
+            let mut state = crate::state::tests::test_state_with_unreachable_database_url(
+                "postgres://127.0.0.1:1/none",
+            )
+            .await;
+            // Whatever the environment says, the operator is told what the relay does.
+            let config = Arc::make_mut(&mut Arc::get_mut(&mut state).expect("exclusive").config);
+            config.tor.enabled = enabled;
+            state
+        }
 
-        let mut state = crate::state::tests::test_state_with_unreachable_database_url(
-            "postgres://127.0.0.1:1/none",
-        )
-        .await;
-        // Whatever the environment says, an operator who turned Tor off is told so.
-        let config = Arc::make_mut(&mut Arc::get_mut(&mut state).expect("exclusive").config);
-        config.tor.enabled = false;
+        assert_eq!(
+            onion_payload(state_with_tor(false).await).await,
+            json!({ "enabled": false })
+        );
+
+        // Tor is on and no onion is hosted yet: the service is starting, not off.
+        let state = state_with_tor(true).await;
         assert_eq!(
             onion_payload(state.clone()).await,
-            json!({ "enabled": false })
+            json!({ "enabled": true, "service": "starting" })
         );
 
         state.onion.set(hosted(None)).expect("set once");
@@ -5268,6 +5290,21 @@ mod tests {
                 "bootstrap": { "state": "bootstrapping", "attempt": 1 },
                 "service": "down",
                 "identity_link_published": false,
+            })
+        );
+
+        // A relay whose onion could not start does not look like one still starting.
+        let failed = state_with_tor(true).await;
+        failed
+            .onion_failure
+            .set("could not store the onion identity: Permission denied (os error 13)".to_owned())
+            .expect("set once");
+        assert_eq!(
+            onion_payload(failed).await,
+            json!({
+                "enabled": true,
+                "service": "down",
+                "error": "could not store the onion identity: Permission denied (os error 13)",
             })
         );
     }

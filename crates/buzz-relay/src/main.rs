@@ -2349,6 +2349,9 @@ async fn serve(
         }
         Err(error) => {
             error!("Onion service failed to start; serving without Tor: {error}");
+            if state.onion_failure.set(format!("{error:#}")).is_err() {
+                unreachable!("the onion failure is recorded exactly once, right here");
+            }
             step.degrade();
             None
         }
