@@ -9,7 +9,7 @@ use std::io::Read;
 use std::io::Write;
 
 use nostr::nips::nip06::FromMnemonic;
-use nostr::{EventBuilder, Keys, Kind, PublicKey, Tag, ToBech32};
+use nostr::{EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp, ToBech32};
 use serde_json::{json, Value};
 
 use buzz_identity::{link_tags, parse_link_tags, Ed25519Identity, Ed25519PublicKey, IdentityView};
@@ -180,6 +180,30 @@ async fn link(client: &BuzzClient, out: &mut dyn Write) -> Result<(), CliError> 
     publish_link(client, &keypair, out).await
 }
 
+/// The date of the newest link the relay holds for `pubkey`, if it holds one.
+///
+/// Nothing here turns on whether that link is well signed: its date is all a
+/// new link needs to be past.
+async fn link_on_record(client: &BuzzClient, pubkey: &PublicKey) -> Result<Option<u64>, CliError> {
+    let hex_pubkey = pubkey.to_hex();
+    let filter = json!({ "kinds": [KIND_ED25519_IDENTITY], "authors": [hex_pubkey] });
+    let response = client.query(&filter).await?;
+    let events: Vec<Value> = serde_json::from_str(&response)
+        .map_err(|e| CliError::Other(format!("failed to parse query response: {e}")))?;
+    Ok(newest_link(&events, &hex_pubkey).and_then(|event| event["created_at"].as_u64()))
+}
+
+/// When to date a new link.
+///
+/// A relay replaces a link only with a newer one, to the second, so a link
+/// published again in the second of the one on record would be refused as no
+/// newer. That one is dated a second after it; any other is dated now.
+fn link_time(now: Timestamp, on_record: Option<u64>) -> Timestamp {
+    on_record.map_or(now, |existing| {
+        now.max(Timestamp::from_secs(existing.saturating_add(1)))
+    })
+}
+
 /// Bind the CLI's Nostr key to `keypair` and print the relay's write result
 /// with the two addresses the key is now reachable under.
 pub(crate) async fn publish_link(
@@ -193,8 +217,13 @@ pub(crate) async fn publish_link(
         .map(|tag| Tag::parse(tag.iter().map(String::as_str)))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CliError::Other(format!("identity link tag is malformed: {e}")))?;
+    let created_at = link_time(Timestamp::now(), link_on_record(client, &nostr).await?);
     let event = client
-        .sign_event(EventBuilder::new(Kind::Custom(KIND_ED25519_IDENTITY as u16), "").tags(tags))
+        .sign_event(
+            EventBuilder::new(Kind::Custom(KIND_ED25519_IDENTITY as u16), "")
+                .tags(tags)
+                .custom_created_at(created_at),
+        )
         .await?;
     let response = client.submit_event(event).await?;
     let normalized =
@@ -327,6 +356,7 @@ async fn get(
 mod tests {
     use super::*;
     use buzz_identity::Ed25519KeyPair;
+    use std::sync::{Arc, Mutex};
 
     const MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -530,5 +560,166 @@ mod tests {
             LinkCheck::Invalid(error) => assert!(!error.is_empty()),
             other => panic!("expected Invalid, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_new_link_is_dated_past_whatever_is_on_record() {
+        let now = Timestamp::from_secs(1_000);
+        for (on_record, dated) in [(None, 1_000), (Some(900), 1_000), (Some(1_000), 1_001)] {
+            assert_eq!(
+                link_time(now, on_record),
+                Timestamp::from_secs(dated),
+                "on record: {on_record:?}"
+            );
+        }
+        // Ahead of this clock, a link still has to be dated past it.
+        assert_eq!(link_time(now, Some(1_100)), Timestamp::from_secs(1_101));
+    }
+
+    /// A relay keeping the newest link per author, as a replaceable event is
+    /// kept: only a strictly newer one replaces it.
+    #[derive(Clone, Default)]
+    struct NewestLink(Arc<Mutex<Option<Value>>>);
+
+    /// A relay keeping the newest link, its URL, and the Nostr key it sees.
+    async fn relay_keeping_the_newest_link() -> (String, NewestLink, Keys) {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        let asks_for = |filter: &Value, event: &Value| {
+            filter["kinds"]
+                .as_array()
+                .is_some_and(|kinds| kinds.contains(&json!(KIND_ED25519_IDENTITY)))
+                && filter["authors"].as_array().is_some_and(|authors| {
+                    event["pubkey"]
+                        .as_str()
+                        .is_some_and(|author| authors.contains(&json!(author)))
+                })
+        };
+        let newest = NewestLink::default();
+        let app = axum::Router::new()
+            .route(
+                "/query",
+                post(
+                    move |State(newest): State<NewestLink>, body: axum::body::Bytes| async move {
+                        let filters: Vec<Value> =
+                            serde_json::from_slice(&body).expect("the request is filters");
+                        let held = newest.0.lock().expect("lock").clone();
+                        let events: Vec<Value> = held
+                            .filter(|event| filters.iter().any(|filter| asks_for(filter, event)))
+                            .into_iter()
+                            .collect();
+                        (StatusCode::OK, axum::Json(events))
+                    },
+                ),
+            )
+            .route(
+                "/events",
+                post(
+                    |State(newest): State<NewestLink>, axum::Json(event): axum::Json<Value>| async move {
+                        let mut held = newest.0.lock().expect("lock");
+                        let newer = held.as_ref().is_none_or(|on_record| {
+                            event["created_at"].as_u64() > on_record["created_at"].as_u64()
+                        });
+                        let reply = if newer {
+                            *held = Some(event.clone());
+                            json!({ "event_id": event["id"], "accepted": true })
+                        } else {
+                            json!({
+                                "event_id": event["id"],
+                                "accepted": true,
+                                "message": "duplicate: a newer event is already stored",
+                            })
+                        };
+                        (StatusCode::OK, axum::Json(reply))
+                    },
+                ),
+            )
+            .with_state(newest.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("the relay serves") });
+        (format!("http://{address}"), newest, Keys::generate())
+    }
+
+    fn on_record(newest: &NewestLink, keys: &Keys, created_at: Timestamp) -> nostr::Event {
+        let event = EventBuilder::new(Kind::Custom(KIND_ED25519_IDENTITY as u16), "")
+            .custom_created_at(created_at)
+            .sign_with_keys(keys)
+            .expect("sign");
+        *newest.0.lock().expect("lock") = Some(serde_json::to_value(&event).expect("json"));
+        event
+    }
+
+    /// Mutation: date a link `now` whatever is on record → publishing again
+    /// in the same second is refused as no newer → RED.
+    #[tokio::test]
+    async fn a_link_published_again_in_the_same_second_is_still_stored() {
+        let (url, newest, keys) = relay_keeping_the_newest_link().await;
+        let now = Timestamp::now();
+        let on_record = on_record(&newest, &keys, now);
+        let client = BuzzClient::new(
+            url,
+            crate::credentials::Credentials::from_keys(keys.clone()),
+        )
+        .expect("client");
+        let identity = Ed25519KeyPair::from_seed([4u8; 32]);
+        publish_link(&client, &identity, &mut Vec::new())
+            .await
+            .expect("the link published again is stored");
+
+        let stored = newest
+            .0
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("a link on record");
+        assert_ne!(
+            stored["id"],
+            json!(on_record.id.to_hex()),
+            "the new link won"
+        );
+        let stored_at = stored["created_at"].as_u64().expect("dated");
+        assert!(
+            stored_at > on_record.created_at.as_secs() && stored_at <= now.as_secs() + 1,
+            "dated {stored_at}, on record was {} and it is now {now}",
+            on_record.created_at.as_secs()
+        );
+        match check_link(std::slice::from_ref(&stored), &keys.public_key()) {
+            LinkCheck::Verified(view) => {
+                assert_eq!(view.onion_address, identity.public_key().onion_address())
+            }
+            other => panic!("the stored link is {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_link_is_dated_now() {
+        let (url, newest, keys) = relay_keeping_the_newest_link().await;
+        let client = BuzzClient::new(
+            url,
+            crate::credentials::Credentials::from_keys(keys.clone()),
+        )
+        .expect("client");
+        let identity = Ed25519KeyPair::from_seed([5u8; 32]);
+        let before = Timestamp::now().as_secs();
+        publish_link(&client, &identity, &mut Vec::new())
+            .await
+            .expect("the first link is stored");
+        let after = Timestamp::now().as_secs();
+
+        let stored = newest
+            .0
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("a link on record");
+        let stored_at = stored["created_at"].as_u64().expect("dated");
+        assert!(
+            (before..=after).contains(&stored_at),
+            "dated {stored_at}, it is {after}"
+        );
     }
 }

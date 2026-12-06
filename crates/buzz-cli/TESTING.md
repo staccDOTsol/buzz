@@ -559,7 +559,8 @@ buzz identity get --pubkey <your hex or npub>
 # Expected: {"created_at":N,"ed25519_pubkey":…,"event_id":"…","linked":true,"onion_address":…,"pubkey":"<hex>","solana_address":…,"verified":true}
 buzz identity get --pubkey <an author with no link>
 # Expected: {"linked":false,"pubkey":"<hex>"}
-buzz identity link                              # again: a newer link replaces the older one
+buzz identity link                              # again: the newer link replaces the older one
+buzz identity link && buzz identity link        # twice in one second: both exit 0, the second wins
 
 # the relay's onion, and whether the relay's own key signed it
 buzz tor status
