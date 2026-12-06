@@ -385,7 +385,8 @@ pub enum TorCmd {
     /// and whether the relay's own key signed that onion
     Status,
     /// Run a Tor node on this install: serve a local port as your onion and
-    /// link that onion to your Nostr key. Runs until Ctrl-C.
+    /// link that onion to your Nostr key. Runs until Ctrl-C. Whatever answers
+    /// on that port is published to the Tor network, so check what it is first.
     #[command(after_help = "Example:\n  buzz tor serve 8080")]
     Serve {
         /// Local TCP port to serve on every port of your onion

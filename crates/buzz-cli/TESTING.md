@@ -575,6 +575,8 @@ buzz tor status
 
 # run a Tor node on this install: serves :8080 as your onion, links it, blocks until Ctrl-C
 # Needs outbound access to the Tor network. Reports progress on stderr.
+# Whatever listens on the port is published, so start your own service on it
+# first and check it is yours (lsof -nP -iTCP:8080 -sTCP:LISTEN) before serving.
 buzz tor serve 8080
 # Expected (stdout, once): {"link":{…write result…},"onion_address":"…onion","solana_address":"…","target":"127.0.0.1:8080"}
 # Expected (stderr, a line for each change; the onion is served once it reads reachable,

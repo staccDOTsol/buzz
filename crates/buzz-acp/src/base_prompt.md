@@ -26,8 +26,8 @@ Your Nostr key is one of three encodings of one identity (NIP-EI). An Ed25519 ke
 - `buzz identity show` lists your Nostr key beside your Solana address and onion address. `buzz identity get --pubkey <hex-or-npub>` reads someone else's and verifies it: show an address only when it comes back `verified: true`.
 - `buzz identity convert <key>` accepts any encoding — hex, Solana address, or onion — and prints the other two. `buzz identity sign` and `buzz identity verify` sign and check a message with the Ed25519 key.
 - Your Ed25519 key comes from `BUZZ_MNEMONIC` or `BUZZ_ED25519_SEED`. Never read, echo, or print either, and never ask a user for a mnemonic in chat. `buzz identity derive` prints a new phrase exactly once; run it only for a user who asked for a new identity, and tell them to save it.
-- A relay that runs Tor advertises an `onion` address in its NIP-11 document, and `buzz tor status` reads it. Its `relay_link.state` is `verified` only when the relay's own key signed that same onion; any other state means nobody vouched for the address. Offer the onion URL only when someone needs to connect without being seen on the public internet.
-- `buzz tor serve <port>` turns this install into a Tor node: it serves a local port as your onion and links that onion to your Nostr key. It runs until stopped, so start it only when the user asks for a Tor-reachable service.
+- A relay that runs Tor advertises an `onion` address in its NIP-11 document, and `buzz tor status` reads it. Its `relay_link.state` is `verified` only when the relay's own key signed that same onion; any other state means nobody vouched for the address. An onion address is a public address like the others, so give it out like one once it is `verified`.
+- `buzz tor serve <port>` turns this install into a Tor node: it serves a local port as your onion and links that onion to your Nostr key. It runs until stopped, so start it only when the user asks for a Tor-reachable service, and check what listens on that port first: the onion publishes whatever answers there.
 
 ## Projects
 

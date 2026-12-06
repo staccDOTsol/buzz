@@ -1,10 +1,10 @@
 //! `buzz tor` subcommands — find a relay's onion, and run a Tor node yourself.
 //!
-//! Every Buzz relay hosts itself as a Tor v3 onion (NIP-EI). `status` reads
-//! that address from the relay's NIP-11 document. `serve` makes this install
-//! a Tor node too: it fronts a local port as the onion of your Ed25519
-//! identity and links that identity to your Nostr key, so others can reach
-//! you over Tor and check it is you.
+//! A Buzz relay hosts itself as a Tor v3 onion (NIP-EI) unless its operator
+//! turns Tor off. `status` reads that address from the relay's NIP-11 document.
+//! `serve` makes this install a Tor node too: it fronts a local port as the
+//! onion of your Ed25519 identity and links that identity to your Nostr key,
+//! so others can reach you over Tor and check it is you.
 
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
